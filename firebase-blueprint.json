@@ -54,7 +54,9 @@
         "supervisorApproved": { "type": "boolean" },
         "summary": { "type": "object" },
         "reopenHistory": { "type": "array" },
-        "reopenPin": { "type": "string", "maxLength": 16 }
+        "editHistory": { "type": "array" },
+        "reopenPin": { "type": "string", "maxLength": 16 },
+        "editPin": { "type": "string", "maxLength": 16 }
       },
       "required": [
         "id",

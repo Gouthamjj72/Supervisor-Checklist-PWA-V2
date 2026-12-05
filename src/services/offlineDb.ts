@@ -135,6 +135,11 @@ export async function getLocalSession(id: string): Promise<InspectionSessionReco
   return db.get('sessions', id);
 }
 
+export async function deleteLocalSession(id: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('sessions', id);
+}
+
 export async function queueSessionForSync(session: InspectionSessionRecord): Promise<void> {
   const db = await getDb();
   await db.put('sync_queue', {

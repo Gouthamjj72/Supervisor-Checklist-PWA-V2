@@ -3,10 +3,13 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Edit3,
   FileSpreadsheet,
   FileText,
+  History,
   Lock,
   MessageCircle,
+  Trash2,
   Unlock,
 } from 'lucide-react';
 import { InspectionSessionRecord } from '../types/audit';
@@ -24,7 +27,11 @@ interface ShopAuditReportViewProps {
   eveningSession: InspectionSessionRecord | null;
   theme: 'blue' | 'red';
   canReopen?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
   onRequestReopen?: (session: InspectionSessionRecord) => void;
+  onEditSession?: (session: InspectionSessionRecord) => void;
+  onDeleteSession?: (session: InspectionSessionRecord) => void;
 }
 
 export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
@@ -34,7 +41,11 @@ export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
   eveningSession,
   theme,
   canReopen = false,
+  canEdit = false,
+  canDelete = false,
   onRequestReopen,
+  onEditSession,
+  onDeleteSession,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -149,6 +160,9 @@ export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
               Supervisor: <strong className="text-slate-900">{session.supervisorName}</strong>
               {' · '}
               Original Locked: {formatTimestamp(session.originalSubmittedAtIso)}
+              {session.editHistory && session.editHistory.length > 0 && (
+                <> · Edited {session.editHistory.length}×</>
+              )}
               {session.syncStatus === 'pending_sync' && ' · Queued Offline'}
             </p>
           ) : (
@@ -159,8 +173,8 @@ export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
         </div>
 
         {session && (
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700">
+          <div className="flex flex-wrap items-center gap-2 no-print">
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 mr-1">
               {session.status === 'locked' ? (
                 <>
                   <Lock className="h-3.5 w-3.5 text-slate-500" />
@@ -174,14 +188,40 @@ export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
               )}
             </span>
 
+            {canEdit && onEditSession && (
+              <button
+                type="button"
+                onClick={() => onEditSession(session)}
+                className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors ${
+                  theme === 'red'
+                    ? 'border-red-200 bg-white text-red-700 hover:bg-red-50'
+                    : 'border-sky-200 bg-white text-sky-700 hover:bg-sky-50'
+                }`}
+              >
+                <Edit3 className="h-3.5 w-3.5" />
+                Edit Report
+              </button>
+            )}
+
+            {canDelete && onDeleteSession && (
+              <button
+                type="button"
+                onClick={() => onDeleteSession(session)}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            )}
+
             {canReopen && session.status === 'locked' && onRequestReopen && (
               <button
                 type="button"
                 onClick={() => onRequestReopen(session)}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 text-xs font-semibold text-red-700 hover:bg-red-100"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 text-xs font-semibold text-amber-800 hover:bg-amber-100"
               >
                 <Unlock className="h-3.5 w-3.5" />
-                Reopen Session
+                Reopen
               </button>
             )}
           </div>
@@ -231,6 +271,46 @@ export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
                   Reopened by <strong>{rh.reopenedBy}</strong> on {formatTimestamp(rh.reopenedAtIso)} — Reason: {rh.reason}
                 </p>
               ))}
+            </div>
+          )}
+
+          {session.editHistory && session.editHistory.length > 0 && (
+            <div className="border-b border-sky-100 bg-sky-50/60 px-4 py-3 text-xs text-slate-800 sm:px-6 space-y-2">
+              <p className="font-semibold text-slate-900 flex items-center gap-1.5">
+                <History className="h-3.5 w-3.5 text-sky-700" />
+                Edit History ({session.editHistory.length}{' '}
+                {session.editHistory.length === 1 ? 'edit' : 'edits'})
+              </p>
+              <div className="space-y-2">
+                {session.editHistory.map((eh, i) => (
+                  <div
+                    key={i}
+                    className="rounded-lg border border-sky-200/80 bg-white px-3 py-2 space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">
+                        {eh.editedByName}{' '}
+                        <span className="text-[11px] font-medium text-slate-500">
+                          ({eh.editedByRole === 'admin' ? 'Management' : 'Supervisor'})
+                        </span>
+                      </span>
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        {formatTimestamp(eh.editedAtIso)}
+                      </span>
+                    </div>
+                    <p className="text-slate-700">
+                      <strong>Reason:</strong> {eh.reason}
+                    </p>
+                    {eh.changesSummary && eh.changesSummary.length > 0 && (
+                      <ul className="list-disc pl-4 text-[11px] text-slate-600 space-y-0.5">
+                        {eh.changesSummary.map((c, idx) => (
+                          <li key={idx}>{c}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

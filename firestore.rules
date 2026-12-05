@@ -75,7 +75,7 @@ service cloud.firestore {
           'submittedAt', 'originalSubmittedAtIso', 'updatedAt',
           'checklistItems', 'appliances', 'containers',
           'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved',
-          'summary', 'reopenHistory', 'reopenPin'
+          'summary', 'reopenHistory', 'editHistory', 'reopenPin', 'editPin'
         ]) &&
         isValidId(data.id) &&
         data.inspectionDate is string && data.inspectionDate.size() == 10 && data.inspectionDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
@@ -100,7 +100,9 @@ service cloud.firestore {
         data.supervisorApproved is bool && data.supervisorApproved == true &&
         data.summary is map &&
         data.reopenHistory is list && data.reopenHistory.size() <= 20 &&
-        (!('reopenPin' in data) || (data.reopenPin is string && data.reopenPin.size() <= 16));
+        (!('editHistory' in data) || (data.editHistory is list && data.editHistory.size() <= 40)) &&
+        (!('reopenPin' in data) || (data.reopenPin is string && data.reopenPin.size() <= 16)) &&
+        (!('editPin' in data) || (data.editPin is string && data.editPin.size() <= 16));
     }
 
     function isValidOutletOpenIssues(data) {
@@ -113,10 +115,20 @@ service cloud.firestore {
         data.openContainers is list && data.openContainers.size() <= 20;
     }
 
-    // Admin UID registry
+    // Admin UID registry (requires verified Google user + valid Management PIN)
     match /admins/{uid} {
       allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
-      allow list, create, update, delete: if false;
+      allow create, update: if isValidId(uid) &&
+        isVerifiedUser() &&
+        request.auth.uid == uid &&
+        incoming().keys().hasAll(['uid', 'email', 'createdAt', 'authPin']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'createdAt', 'authPin']) &&
+        incoming().uid == uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt is timestamp &&
+        incoming().createdAt == request.time &&
+        incoming().authPin == '3560';
+      allow list, delete: if false;
     }
 
     // Outlets directory (15 default + custom shops, shop names only)
@@ -127,13 +139,13 @@ service cloud.firestore {
         isValidOutlet(incoming()) &&
         incoming().id == outletId &&
         incoming().createdAt == request.time &&
-        (isVerifiedUser() || ('authPin' in incoming() && incoming().authPin == '3560'));
+        (isAdmin() || (isVerifiedUser() && 'authPin' in incoming() && incoming().authPin == '3560'));
       allow update: if isValidId(outletId) &&
         isValidOutlet(incoming()) &&
         incoming().id == existing().id &&
         incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'shortName', 'authPin']) &&
-        (isVerifiedUser() || ('authPin' in incoming() && incoming().authPin == '3560'));
+        (isAdmin() || (isVerifiedUser() && 'authPin' in incoming() && incoming().authPin == '3560'));
       allow delete: if false;
     }
 
@@ -196,10 +208,25 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'updatedAt', 'checklistItems', 'appliances', 'containers',
               'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved', 'summary',
-              'supervisorName', 'supervisorEmail', 'reopenPin'
+              'supervisorName', 'supervisorEmail', 'editHistory', 'reopenPin'
             ])
           ) ||
-          // Action 2: Management Reopen with PIN 3560 (immutable audit answers & original timestamp)
+          // Action 2: Supervisor edits their own submitted report with tracked editHistory
+          (
+            isVerifiedUser() &&
+            existing().supervisorUid == request.auth.uid &&
+            existing().status == 'locked' &&
+            incoming().status == 'locked' &&
+            incoming().reopenHistory == existing().reopenHistory &&
+            'editHistory' in incoming() &&
+            incoming().editHistory.size() >= 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'updatedAt', 'checklistItems', 'appliances', 'containers',
+              'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved', 'summary',
+              'supervisorName', 'supervisorEmail', 'editHistory'
+            ])
+          ) ||
+          // Action 3: Management Reopen with PIN 3560 (immutable audit answers & original timestamp)
           (
             existing().status == 'locked' &&
             incoming().status == 'reopened' &&
@@ -217,10 +244,21 @@ service cloud.firestore {
               'status', 'reopenHistory', 'updatedAt', 'reopenPin'
             ])
           ) ||
-          // Action 3: Authenticated Admin override
-          isAdmin()
+          // Action 4: Authenticated Admin edit (tracks editHistory)
+          (
+            (isAdmin() || (isVerifiedUser() && 'editPin' in incoming() && incoming().editPin == '3560')) &&
+            'editHistory' in incoming() &&
+            incoming().editHistory.size() >= 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'updatedAt', 'checklistItems', 'appliances', 'containers',
+              'summary', 'editHistory', 'editPin'
+            ])
+          )
         );
-      allow delete: if false;
+      allow delete: if isValidId(sessionId) && (
+        isAdmin() ||
+        (isVerifiedUser() && resource != null && resource.data.supervisorUid == request.auth.uid)
+      );
     }
 
     // Carried-forward unresolved issues per outlet (zero PII)
@@ -228,11 +266,11 @@ service cloud.firestore {
       allow get: if isValidId(outletId) && (resource == null || resource.data.outletId == outletId);
       allow list: if resource.data.outletId is string && request.query.limit != null && request.query.limit <= 50;
       allow create, update: if isValidId(outletId) &&
-        isVerifiedUser() &&
+        (isVerifiedUser() || isAdmin()) &&
         isValidOutletOpenIssues(incoming()) &&
         incoming().outletId == outletId &&
         incoming().updatedAt == request.time;
-      allow delete: if false;
+      allow delete: if isValidId(outletId) && (isVerifiedUser() || isAdmin());
     }
   }
 }

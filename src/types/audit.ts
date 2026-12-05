@@ -77,6 +77,15 @@ export interface ReopenRecord {
   previousSubmittedAtIso: string;
 }
 
+export interface EditHistoryEntry {
+  editedAtIso: string;
+  editedByName: string;
+  editedByEmail: string;
+  editedByRole: 'supervisor' | 'admin';
+  reason: string;
+  changesSummary: string[];
+}
+
 export interface SessionSummary {
   totalItems: number;
   passCount: number;
@@ -108,6 +117,7 @@ export interface InspectionSessionRecord {
   supervisorApproved: boolean;
   summary: SessionSummary;
   reopenHistory: ReopenRecord[];
+  editHistory: EditHistoryEntry[];
   syncStatus?: 'synced' | 'pending_sync';
 }
 
@@ -165,6 +175,8 @@ export interface SupervisorUser {
 }
 
 export interface AdminSession {
+  uid: string;
+  email: string;
   managerName: string;
   authenticatedAtIso: string;
 }

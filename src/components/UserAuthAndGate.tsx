@@ -4,13 +4,9 @@ import {
   AlertCircle,
   ArrowLeft,
   Check,
-  Edit3,
   LogOut,
-  Plus,
-  Store,
 } from 'lucide-react';
 import { auth, googleProvider } from '../services/firebase';
-import { addCustomOutlet } from '../services/auditService';
 import { Outlet, SupervisorUser } from '../types/audit';
 
 interface UserAuthAndGateProps {
@@ -31,10 +27,6 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
   const [unauthorizedDomain, setUnauthorizedDomain] = useState('');
   const [domainCopied, setDomainCopied] = useState(false);
   const [chosenOutletId, setChosenOutletId] = useState<string>('');
-  const [showAddShop, setShowAddShop] = useState(false);
-  const [newShopName, setNewShopName] = useState('');
-  const [addingShop, setAddingShop] = useState(false);
-  const [shopError, setShopError] = useState('');
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
@@ -74,32 +66,6 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
     }
   };
 
-  const handleAddShop = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setShopError('');
-    const trimmed = newShopName.trim();
-    if (trimmed.length < 2) {
-      setShopError('Enter a valid shop name (at least 2 characters).');
-      return;
-    }
-    setAddingShop(true);
-    try {
-      const created = await addCustomOutlet(
-        trimmed,
-        outlets,
-        supervisor?.name || supervisor?.email || 'Supervisor',
-        false
-      );
-      setNewShopName('');
-      setShowAddShop(false);
-      setChosenOutletId(created.id);
-    } catch (err) {
-      setShopError(err instanceof Error ? err.message : 'Failed to add shop.');
-    } finally {
-      setAddingShop(false);
-    }
-  };
-
   const selectedOutlet = outlets.find((o) => o.id === chosenOutletId);
 
   // Step 1: Mandatory Google Sign-In
@@ -116,17 +82,26 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
               <ArrowLeft className="h-4 w-4" />
               Portals
             </button>
-            <span className="font-display text-base font-bold text-sky-700">
-              Field Supervisor Portal
-            </span>
+            <div className="flex items-center gap-2.5">
+              <img
+                src="/assets/aistudio/Supervisors_Outlet_Checklist_Badge_5c7b2927.png"
+                alt="SRLB Logo"
+                className="h-8 w-8 rounded-lg object-contain"
+              />
+              <span className="font-display text-base font-bold text-sky-700">
+                Field Supervisor Portal
+              </span>
+            </div>
           </div>
         </header>
 
         <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center px-4 py-10">
           <div className="rounded-2xl border border-sky-200 bg-white p-6 shadow-sm sm:p-8">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-sky-50 text-sky-600 border border-sky-100">
-              <Store className="h-6 w-6" />
-            </div>
+            <img
+              src="/assets/aistudio/Supervisors_Outlet_Checklist_Badge_5c7b2927.png"
+              alt="SRLB Supervisors Outlet Checklist"
+              className="h-16 w-16 rounded-2xl object-contain border border-sky-100 bg-white p-1"
+            />
             <h1 className="mt-5 font-display text-2xl font-bold text-slate-900">
               Supervisor Sign In
             </h1>
@@ -182,28 +157,27 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
     );
   }
 
-  // Step 2: Mandatory Single-Outlet Selection (Pre-Dashboard Gate)
+  // Step 2: Mandatory Single-Outlet Selection (Pre-Dashboard Gate — no Add Shop for users)
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
       <header className="sticky top-0 z-20 border-b border-sky-100 bg-white px-4 py-3 sm:px-8">
         <div className="mx-auto flex max-w-4xl items-center justify-between gap-4">
-          <div className="min-w-0">
-            <p className="font-display text-base font-bold text-slate-900 truncate">
-              Select Your Outlet
-            </p>
-            <p className="text-xs text-slate-500 truncate">
-              {supervisor.name} · {supervisor.email}
-            </p>
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src="/assets/aistudio/Supervisors_Outlet_Checklist_Badge_5c7b2927.png"
+              alt="SRLB Logo"
+              className="h-9 w-9 rounded-lg object-contain shrink-0"
+            />
+            <div className="min-w-0">
+              <p className="font-display text-base font-bold text-slate-900 truncate">
+                Select Your Outlet
+              </p>
+              <p className="text-xs text-slate-500 truncate">
+                {supervisor.name} · {supervisor.email}
+              </p>
+            </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowAddShop((v) => !v)}
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 text-xs font-semibold text-sky-700 hover:bg-sky-100 transition-colors"
-            >
-              <Edit3 className="h-3.5 w-3.5" />
-              Add Shop
-            </button>
             <button
               type="button"
               onClick={() => signOut(auth)}
@@ -220,38 +194,6 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
         <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4 text-sm text-sky-900">
           Choose <strong>one outlet</strong> for this inspection session. Once you tap <strong>Continue</strong>, your workspace locks strictly to that shop.
         </div>
-
-        {showAddShop && (
-          <form
-            onSubmit={handleAddShop}
-            className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
-          >
-            <label className="block text-xs font-semibold text-slate-700">
-              New Outlet / Shop Name (Shop name only)
-            </label>
-            <div className="mt-2 flex flex-col gap-2 sm:flex-row">
-              <input
-                type="text"
-                value={newShopName}
-                onChange={(e) => setNewShopName(e.target.value)}
-                placeholder="e.g., Outlet 16 – Indiranagar"
-                maxLength={90}
-                className="flex-1 min-h-[48px] rounded-xl border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={addingShop}
-                className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-60"
-              >
-                <Plus className="h-4 w-4" />
-                {addingShop ? 'Adding…' : 'Save Shop'}
-              </button>
-            </div>
-            {shopError && (
-              <p className="mt-2 text-xs font-medium text-red-600">{shopError}</p>
-            )}
-          </form>
-        )}
 
         <div className="mt-5 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
           {outlets.map((outlet) => {

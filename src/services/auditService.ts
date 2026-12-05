@@ -1,8 +1,10 @@
 import {
   collection,
+  deleteDoc,
   deleteField,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -20,15 +22,21 @@ import {
 } from '../data/checklists';
 import {
   ConfigListItem,
+  EditHistoryEntry,
   InspectionSessionRecord,
   Outlet,
   OutletOpenIssues,
   ReopenRecord,
 } from '../types/audit';
 import { slugifyId } from '../utils/imageCompress';
+import {
+  computeEditChangesSummary,
+  computeSessionSummary,
+} from '../utils/sessionDiff';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
   deleteDraft,
+  deleteLocalSession,
   getCachedConfig,
   getCachedOpenIssues,
   getCachedOutlets,
@@ -84,8 +92,29 @@ function mapDocToSession(id: string, data: Record<string, unknown>): InspectionS
     reopenHistory: Array.isArray(data.reopenHistory)
       ? (data.reopenHistory as ReopenRecord[])
       : [],
+    editHistory: Array.isArray(data.editHistory)
+      ? (data.editHistory as EditHistoryEntry[])
+      : [],
     syncStatus: 'synced',
   };
+}
+
+export async function registerAdminWithPin(
+  uid: string,
+  email: string,
+  pin: string
+): Promise<void> {
+  if (pin !== MANAGEMENT_PIN || !navigator.onLine) return;
+  try {
+    await setDoc(doc(db, 'admins', uid), {
+      uid,
+      email,
+      createdAt: serverTimestamp(),
+      authPin: MANAGEMENT_PIN,
+    });
+  } catch (err) {
+    console.warn('Could not register admin record in Firestore:', err);
+  }
 }
 
 function mergeOutlets(remoteOutlets: Outlet[]): Outlet[] {
@@ -287,19 +316,12 @@ export function subscribeOpenIssues(
   );
 }
 
-async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<void> {
-  const existing = (await getCachedOpenIssues(session.outletId)) || {
-    outletId: session.outletId,
-    updatedAtIso: new Date().toISOString(),
-    openChecklistItems: [],
-    openAppliances: [],
-    openContainers: [],
-  };
-
-  // Merge checklist items: remove resolved (pass/na), upsert failed
-  const checklistMap = new Map(
-    existing.openChecklistItems.map((i) => [i.title, i])
-  );
+function applySessionToIssueMaps(
+  session: InspectionSessionRecord,
+  checklistMap: Map<string, OutletOpenIssues['openChecklistItems'][number]>,
+  appMap: Map<string, OutletOpenIssues['openAppliances'][number]>,
+  contMap: Map<string, OutletOpenIssues['openContainers'][number]>
+) {
   for (const item of session.checklistItems) {
     if (item.status === 'fail') {
       checklistMap.set(item.title, {
@@ -313,8 +335,6 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
     }
   }
 
-  // Merge appliances: remove working/not_available, upsert not_working/maintenance
-  const appMap = new Map(existing.openAppliances.map((a) => [a.name, a]));
   for (const app of session.appliances) {
     if (app.status === 'not_working' || app.status === 'maintenance') {
       appMap.set(app.name, {
@@ -328,8 +348,6 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
     }
   }
 
-  // Merge containers: remove pass, upsert fail
-  const contMap = new Map(existing.openContainers.map((c) => [c.name, c]));
   for (const cont of session.containers) {
     if (cont.status === 'fail') {
       contMap.set(cont.name, {
@@ -341,6 +359,24 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
       contMap.delete(cont.name);
     }
   }
+}
+
+async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<void> {
+  const existing = (await getCachedOpenIssues(session.outletId)) || {
+    outletId: session.outletId,
+    updatedAtIso: new Date().toISOString(),
+    openChecklistItems: [],
+    openAppliances: [],
+    openContainers: [],
+  };
+
+  const checklistMap = new Map(
+    existing.openChecklistItems.map((i) => [i.title, i])
+  );
+  const appMap = new Map(existing.openAppliances.map((a) => [a.name, a]));
+  const contMap = new Map(existing.openContainers.map((c) => [c.name, c]));
+
+  applySessionToIssueMaps(session, checklistMap, appMap, contMap);
 
   const nextIssues: OutletOpenIssues = {
     outletId: session.outletId,
@@ -356,6 +392,64 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
     const path = `outlet_open_issues/${session.outletId}`;
     try {
       await setDoc(doc(db, 'outlet_open_issues', session.outletId), {
+        outletId: nextIssues.outletId,
+        updatedAt: serverTimestamp(),
+        openChecklistItems: nextIssues.openChecklistItems,
+        openAppliances: nextIssues.openAppliances,
+        openContainers: nextIssues.openContainers,
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+}
+
+async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
+  const checklistMap = new Map<string, OutletOpenIssues['openChecklistItems'][number]>();
+  const appMap = new Map<string, OutletOpenIssues['openAppliances'][number]>();
+  const contMap = new Map<string, OutletOpenIssues['openContainers'][number]>();
+
+  let outletSessions: InspectionSessionRecord[] = [];
+  if (navigator.onLine && auth.currentUser) {
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'inspection_sessions'),
+          where('inspectionDate', '>=', '2000-01-01'),
+          limit(100)
+        )
+      );
+      outletSessions = snap.docs
+        .map((d) => mapDocToSession(d.id, d.data()))
+        .filter((s) => s.outletId === outletId)
+        .sort(
+          (a, b) =>
+            a.inspectionDate.localeCompare(b.inspectionDate) ||
+            a.batchType.localeCompare(b.batchType)
+        );
+    } catch {
+      // Fallback safely if offline or query skipped
+    }
+  }
+
+  for (const s of outletSessions) {
+    applySessionToIssueMaps(s, checklistMap, appMap, contMap);
+  }
+
+  const nextIssues: OutletOpenIssues = {
+    outletId,
+    updatedAtIso: new Date().toISOString(),
+    openChecklistItems: Array.from(checklistMap.values()).slice(0, 30),
+    openAppliances: Array.from(appMap.values()).slice(0, 30),
+    openContainers: Array.from(contMap.values()).slice(0, 20),
+  };
+
+  await saveCachedOpenIssues(nextIssues);
+
+  if (navigator.onLine && auth.currentUser) {
+    const path = `outlet_open_issues/${outletId}`;
+    try {
+      await setDoc(doc(db, 'outlet_open_issues', outletId), {
         outletId: nextIssues.outletId,
         updatedAt: serverTimestamp(),
         openChecklistItems: nextIssues.openChecklistItems,
@@ -391,13 +485,7 @@ export async function checkExistingSessionStatus(
   }
 }
 
-async function writeSessionToFirestore(
-  session: InspectionSessionRecord
-): Promise<void> {
-  const path = `inspection_sessions/${session.id}`;
-  const docRef = doc(db, 'inspection_sessions', session.id);
-
-  // Clean item arrays to guarantee no undefined values
+function cleanSessionArrays(session: InspectionSessionRecord) {
   const cleanChecklist = session.checklistItems.map((it) => ({
     order: it.order,
     title: it.title,
@@ -425,11 +513,43 @@ async function writeSessionToFirestore(
     remarks: cn.remarks || '',
   }));
 
+  const cleanEditHistory = (session.editHistory || []).slice(-40).map((eh) => ({
+    editedAtIso: eh.editedAtIso,
+    editedByName: eh.editedByName,
+    editedByEmail: eh.editedByEmail,
+    editedByRole: eh.editedByRole,
+    reason: eh.reason,
+    changesSummary: eh.changesSummary.slice(0, 40),
+  }));
+
+  return { cleanChecklist, cleanAppliances, cleanContainers, cleanEditHistory };
+}
+
+async function writeSessionToFirestore(
+  session: InspectionSessionRecord,
+  options?: { asAdminEdit?: boolean }
+): Promise<void> {
+  const path = `inspection_sessions/${session.id}`;
+  const docRef = doc(db, 'inspection_sessions', session.id);
+  const { cleanChecklist, cleanAppliances, cleanContainers, cleanEditHistory } =
+    cleanSessionArrays(session);
+
   try {
     const existingSnap = await getDoc(docRef);
     if (existingSnap.exists()) {
       const existingData = existingSnap.data();
-      if (existingData.status === 'reopened') {
+      if (options?.asAdminEdit) {
+        await updateDoc(docRef, {
+          status: 'locked',
+          updatedAt: serverTimestamp(),
+          checklistItems: cleanChecklist,
+          appliances: cleanAppliances,
+          containers: cleanContainers,
+          summary: session.summary,
+          editHistory: cleanEditHistory,
+          editPin: MANAGEMENT_PIN,
+        });
+      } else if (existingData.status === 'reopened') {
         await updateDoc(docRef, {
           status: 'locked',
           updatedAt: serverTimestamp(),
@@ -442,7 +562,23 @@ async function writeSessionToFirestore(
           summary: session.summary,
           supervisorName: session.supervisorName,
           supervisorEmail: session.supervisorEmail,
+          editHistory: cleanEditHistory,
           reopenPin: deleteField(),
+        });
+      } else {
+        // Supervisor edit of their own locked report
+        await updateDoc(docRef, {
+          updatedAt: serverTimestamp(),
+          checklistItems: cleanChecklist,
+          appliances: cleanAppliances,
+          containers: cleanContainers,
+          selfiePhoto: session.selfiePhoto,
+          selfieCapturedAt: session.selfieCapturedAt,
+          supervisorApproved: true,
+          summary: session.summary,
+          supervisorName: session.supervisorName,
+          supervisorEmail: session.supervisorEmail,
+          editHistory: cleanEditHistory,
         });
       }
     } else {
@@ -467,6 +603,7 @@ async function writeSessionToFirestore(
         supervisorApproved: true,
         summary: session.summary,
         reopenHistory: session.reopenHistory || [],
+        editHistory: cleanEditHistory,
       });
     }
   } catch (error) {
@@ -480,6 +617,7 @@ export async function submitInspectionSession(
   const lockedRecord: InspectionSessionRecord = {
     ...session,
     status: 'locked',
+    editHistory: session.editHistory || [],
     syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
   };
 
@@ -494,7 +632,6 @@ export async function submitInspectionSession(
       await removeQueuedSyncItem(lockedRecord.id);
       return { synced: true };
     } catch (err) {
-      // If network dropped mid-flight, keep in queue; if permission error, rethrow
       const msg = err instanceof Error ? err.message : '';
       if (msg.includes('Missing or insufficient permissions')) {
         throw err;
@@ -507,6 +644,117 @@ export async function submitInspectionSession(
     await queueSessionForSync({ ...lockedRecord, syncStatus: 'pending_sync' });
     await syncOutletOpenIssues(lockedRecord);
     return { synced: false };
+  }
+}
+
+export async function editSubmittedSession(params: {
+  previousSession: InspectionSessionRecord;
+  nextChecklistItems: InspectionSessionRecord['checklistItems'];
+  nextAppliances: InspectionSessionRecord['appliances'];
+  nextContainers: InspectionSessionRecord['containers'];
+  nextSelfiePhoto?: string;
+  nextSelfieCapturedAt?: string;
+  editedByName: string;
+  editedByEmail: string;
+  editedByRole: 'supervisor' | 'admin';
+  reason: string;
+}): Promise<{ session: InspectionSessionRecord; synced: boolean }> {
+  const {
+    previousSession,
+    nextChecklistItems,
+    nextAppliances,
+    nextContainers,
+    nextSelfiePhoto,
+    nextSelfieCapturedAt,
+    editedByName,
+    editedByEmail,
+    editedByRole,
+    reason,
+  } = params;
+
+  const nowIso = new Date().toISOString();
+  const changesSummary = computeEditChangesSummary(
+    previousSession,
+    nextChecklistItems,
+    nextAppliances,
+    nextContainers,
+    nextSelfiePhoto
+  );
+
+  const historyEntry: EditHistoryEntry = {
+    editedAtIso: nowIso,
+    editedByName: editedByName.trim() || 'Staff',
+    editedByEmail: editedByEmail || '',
+    editedByRole,
+    reason: reason.trim() || 'Report updated after submission',
+    changesSummary,
+  };
+
+  const updatedSession: InspectionSessionRecord = {
+    ...previousSession,
+    status: 'locked',
+    updatedAtIso: nowIso,
+    checklistItems: nextChecklistItems,
+    appliances: nextAppliances,
+    containers: nextContainers,
+    selfiePhoto: nextSelfiePhoto ?? previousSession.selfiePhoto,
+    selfieCapturedAt: nextSelfieCapturedAt ?? previousSession.selfieCapturedAt,
+    supervisorApproved: true,
+    summary: computeSessionSummary(
+      nextChecklistItems,
+      nextAppliances,
+      nextContainers
+    ),
+    editHistory: [...(previousSession.editHistory || []), historyEntry],
+    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+  };
+
+  await saveLocalSession(updatedSession);
+  await deleteDraft(updatedSession.id);
+
+  if (navigator.onLine && auth.currentUser) {
+    try {
+      await writeSessionToFirestore(updatedSession, {
+        asAdminEdit: editedByRole === 'admin',
+      });
+      await recomputeOutletOpenIssues(updatedSession.outletId);
+      await saveLocalSession({ ...updatedSession, syncStatus: 'synced' });
+      await removeQueuedSyncItem(updatedSession.id);
+      return { session: { ...updatedSession, syncStatus: 'synced' }, synced: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('Missing or insufficient permissions')) {
+        throw err;
+      }
+      await queueSessionForSync({ ...updatedSession, syncStatus: 'pending_sync' });
+      await saveLocalSession({ ...updatedSession, syncStatus: 'pending_sync' });
+      return {
+        session: { ...updatedSession, syncStatus: 'pending_sync' },
+        synced: false,
+      };
+    }
+  } else {
+    await queueSessionForSync({ ...updatedSession, syncStatus: 'pending_sync' });
+    await syncOutletOpenIssues(updatedSession);
+    return { session: updatedSession, synced: false };
+  }
+}
+
+export async function deleteSubmittedSession(
+  session: InspectionSessionRecord
+): Promise<void> {
+  const path = `inspection_sessions/${session.id}`;
+  await deleteLocalSession(session.id);
+  await deleteDraft(session.id);
+  await removeQueuedSyncItem(session.id);
+
+  if (navigator.onLine && auth.currentUser) {
+    try {
+      await deleteDoc(doc(db, 'inspection_sessions', session.id));
+      await recomputeOutletOpenIssues(session.outletId);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
   }
 }
 
@@ -536,12 +784,15 @@ export function subscribeSupervisorOutletSessions(
 ): () => void {
   let localCache: InspectionSessionRecord[] = [];
   let remoteCache: InspectionSessionRecord[] = [];
+  let hasRemoteSnapshot = false;
 
   const emitMerged = () => {
     const map = new Map<string, InspectionSessionRecord>();
     for (const s of localCache) {
       if (s.supervisorUid === supervisorUid && s.outletId === outletId) {
-        map.set(s.id, s);
+        if (!hasRemoteSnapshot || s.syncStatus === 'pending_sync') {
+          map.set(s.id, s);
+        }
       }
     }
     for (const s of remoteCache) {
@@ -571,6 +822,7 @@ export function subscribeSupervisorOutletSessions(
   return onSnapshot(
     q,
     (snap) => {
+      hasRemoteSnapshot = true;
       const allSupSessions = snap.docs.map((d) => mapDocToSession(d.id, d.data()));
       remoteCache = allSupSessions.filter((s) => s.outletId === outletId);
       for (const s of remoteCache) {

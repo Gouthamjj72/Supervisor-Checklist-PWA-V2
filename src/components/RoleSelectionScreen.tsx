@@ -20,9 +20,9 @@ export const RoleSelectionScreen: React.FC<RoleSelectionScreenProps> = ({
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <img
-              src="/icon.svg"
-              alt="SRLB Outlet Checklist"
-              className="h-9 w-9 rounded-xl shrink-0"
+              src="/assets/aistudio/Supervisors_Outlet_Checklist_Badge_5c7b2927.png"
+              alt="SRLB Supervisors Outlet Checklist Logo"
+              className="h-10 w-10 rounded-xl object-contain shrink-0"
             />
             <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
               SRLB Outlet Checklist
@@ -41,16 +41,23 @@ export const RoleSelectionScreen: React.FC<RoleSelectionScreenProps> = ({
       </header>
 
       <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col justify-center px-4 py-10 sm:px-8">
-        <div className="max-w-2xl">
-          <p className="text-xs font-semibold tracking-wide text-sky-700">
-            Sreeraj Lassi Bar · Daily Operations & Quality Audit
-          </p>
-          <h1 className="mt-2 font-display text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl text-balance">
-            Choose your workspace portal
-          </h1>
-          <p className="mt-3 text-base text-slate-600 leading-relaxed">
-            Field supervisors complete Morning Opening and Evening Closing inspections for their assigned outlet. Management tracks live compliance across all outlets.
-          </p>
+        <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+          <img
+            src="/assets/aistudio/Supervisors_Outlet_Checklist_Badge_5c7b2927.png"
+            alt="SRLB Supervisors Outlet Checklist"
+            className="h-24 w-24 rounded-2xl object-contain shrink-0 shadow-sm border border-slate-200 bg-white p-1"
+          />
+          <div className="max-w-2xl">
+            <p className="text-xs font-semibold tracking-wide text-sky-700">
+              Sreeraj Lassi Bar · Daily Operations &amp; Quality Audit
+            </p>
+            <h1 className="mt-1.5 font-display text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl text-balance">
+              Choose your workspace portal
+            </h1>
+            <p className="mt-2.5 text-base text-slate-600 leading-relaxed">
+              Field supervisors complete Morning Opening and Evening Closing inspections for their assigned outlet. Management tracks live compliance across all outlets.
+            </p>
+          </div>
         </div>
 
         <div className="mt-8 grid gap-6 md:grid-cols-2">
@@ -96,12 +103,12 @@ export const RoleSelectionScreen: React.FC<RoleSelectionScreenProps> = ({
                 Admin App · Management Portal
               </h2>
               <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-                Enter Manager Name and Management PIN for real-time cross-device tracking across all outlets, session reopening, and PDF/Excel exports.
+                Sign in with Google and enter your Management PIN for real-time cross-device tracking across all outlets, report editing, and PDF/Excel exports.
               </p>
             </div>
             <div className="mt-6 flex items-center justify-between border-t border-slate-100 pt-4">
               <span className="text-xs font-medium text-red-700">
-                Management PIN Access · Live Sync
+                Google Sign-In · Management PIN
               </span>
               <span className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white group-hover:bg-red-700 transition-colors">
                 Open Admin App

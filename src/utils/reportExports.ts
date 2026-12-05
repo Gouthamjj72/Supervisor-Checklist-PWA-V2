@@ -61,6 +61,14 @@ export function buildWhatsAppSummaryText(
         lines.push(`- ${c.name}: ${c.remarks || 'No remarks'}`);
       });
     }
+    if (session.editHistory && session.editHistory.length > 0) {
+      lines.push(`Edits (${session.editHistory.length}):`);
+      session.editHistory.forEach((eh) => {
+        lines.push(
+          `- ${eh.editedByName} (${eh.editedByRole}) at ${formatTimestamp(eh.editedAtIso)}: ${eh.reason}`
+        );
+      });
+    }
     lines.push('');
   };
 
@@ -134,6 +142,18 @@ export function exportShopAuditCsv(
           formatTimestamp(session.originalSubmittedAtIso),
         ]);
       });
+    (session.editHistory || []).forEach((eh, idx) => {
+      rows.push([
+        `${label} (Edit #${idx + 1})`,
+        '-',
+        `${eh.editedByName} (${eh.editedByRole})`,
+        'Edit History',
+        eh.reason,
+        eh.changesSummary.join(' | '),
+        eh.editedByName,
+        formatTimestamp(eh.editedAtIso),
+      ]);
+    });
   };
 
   pushSession('Morning Opening', morning);
@@ -227,6 +247,29 @@ export function exportShopAuditPdf(
 
     const lastTable = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable;
     currentY = (lastTable?.finalY ?? currentY + 20) + 8;
+
+    if (session.editHistory && session.editHistory.length > 0) {
+      if (currentY > 245) {
+        doc.addPage();
+        currentY = 16;
+      }
+      autoTable(doc, {
+        startY: currentY,
+        head: [['Edit Timestamp', 'Edited By', 'Reason', 'Changes']],
+        body: session.editHistory.map((eh) => [
+          formatTimestamp(eh.editedAtIso),
+          `${eh.editedByName} (${eh.editedByRole})`,
+          eh.reason,
+          eh.changesSummary.join('; '),
+        ]),
+        styles: { fontSize: 7.5, cellPadding: 2 },
+        headStyles: { fillColor: [71, 85, 105], textColor: 255 },
+        margin: { left: 14, right: 14 },
+      });
+      currentY =
+        ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ??
+          currentY + 12) + 8;
+    }
   };
 
   renderBatch('Morning Opening Inspection (11:00 AM – 2:00 PM)', morning);

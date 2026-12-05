@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { signOut } from 'firebase/auth';
 import {
   AlertTriangle,
@@ -7,11 +7,13 @@ import {
   Check,
   ChevronRight,
   ClipboardList,
+  Edit3,
   FileBarChart2,
   Image as ImageIcon,
   Lock,
   LogOut,
   Minus,
+  Trash2,
   Unlock,
   WifiOff,
   Wrench,
@@ -27,7 +29,9 @@ import {
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import {
   checkExistingSessionStatus,
+  deleteSubmittedSession,
   drainPendingSyncQueue,
+  editSubmittedSession,
   saveChecklistConfig,
   submitInspectionSession,
   subscribeChecklistConfig,
@@ -117,6 +121,13 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [duplicateStatus, setDuplicateStatus] = useState<'none' | 'locked' | 'reopened'>('none');
 
+  // Edit / Delete submitted report state
+  const [editingSession, setEditingSession] = useState<InspectionSessionRecord | null>(null);
+  const [editReason, setEditReason] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<InspectionSessionRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const draftDirtyRef = useRef(false);
+
   const sessionId = `${inspectionDate}__${lockedOutlet.id}__${batchType}`;
 
   // Subscribe configs, open issues, and supervisor's scoped outlet sessions
@@ -166,10 +177,15 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     };
   }, [sessionId, existingSessionForSlot]);
 
-  // Initialize / restore draft or reopened session
+  // Initialize / restore draft or reopened / editing session
   useEffect(() => {
+    if (editingSession && editingSession.id === sessionId) {
+      return;
+    }
+
     let active = true;
     setDraftLoaded(false);
+    draftDirtyRef.current = false;
     setValidationErrors([]);
     setSubmitBanner(null);
 
@@ -177,12 +193,12 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       batchType === 'morning' ? MORNING_CHECKLIST_ITEMS : EVENING_CHECKLIST_ITEMS;
 
     const load = async () => {
-      // If reopened by management, hydrate from existingSessionForSlot unless a newer draft exists
       const draft = await getDraft(sessionId);
 
       if (!active) return;
 
       if (draft) {
+        draftDirtyRef.current = true;
         setChecklistItems(draft.checklistItems);
         setAppliances(draft.appliances);
         setContainers(draft.containers);
@@ -215,7 +231,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
           photoThumbnail: '',
           carriedForwardWarning: Boolean(match),
           carriedForwardNote: match
-            ? `${match.reportedDate}: ${match.remarks}`
+            ? `${match.reportedDate}: ${match.remarks || 'Failed in previous inspection'}`
             : undefined,
         };
       });
@@ -231,7 +247,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
           photoThumbnail: '',
           carriedForwardWarning: Boolean(match),
           carriedForwardNote: match
-            ? `${match.reportedDate}: ${match.remarks}`
+            ? `${match.reportedDate}: ${match.remarks || 'Issue reported previously'}`
             : undefined,
         };
       });
@@ -246,7 +262,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
           remarks: '',
           carriedForwardWarning: Boolean(match),
           carriedForwardNote: match
-            ? `${match.reportedDate}: ${match.remarks}`
+            ? `${match.reportedDate}: ${match.remarks || 'Failed in previous inspection'}`
             : undefined,
         };
       });
@@ -271,12 +287,60 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     existingSessionForSlot?.status,
     applianceTemplates,
     containerTemplates,
-    openIssues,
+    editingSession?.id,
   ]);
 
-  // Persist draft to IndexedDB whenever edited
+  // Dynamically hydrate carried-forward fail warnings whenever openIssues loads/updates
   useEffect(() => {
-    if (!draftLoaded || duplicateStatus === 'locked') return;
+    if (!openIssues) return;
+    setChecklistItems((prev) =>
+      prev.map((it) => {
+        const match = openIssues.openChecklistItems.find((o) => o.title === it.title);
+        if (!match) return it;
+        return {
+          ...it,
+          carriedForwardWarning: true,
+          carriedForwardNote: `${match.reportedDate}: ${match.remarks || 'Failed in previous inspection'}`,
+        };
+      })
+    );
+    setAppliances((prev) =>
+      prev.map((ap) => {
+        const match = openIssues.openAppliances.find((o) => o.name === ap.name);
+        if (!match) return ap;
+        return {
+          ...ap,
+          carriedForwardWarning: true,
+          carriedForwardNote: `${match.reportedDate}: ${match.remarks || 'Issue reported previously'}`,
+        };
+      })
+    );
+    setContainers((prev) =>
+      prev.map((cn) => {
+        const match = openIssues.openContainers.find((o) => o.name === cn.name);
+        if (!match) return cn;
+        return {
+          ...cn,
+          carriedForwardWarning: true,
+          carriedForwardNote: `${match.reportedDate}: ${match.remarks || 'Failed in previous inspection'}`,
+        };
+      })
+    );
+  }, [openIssues]);
+
+  // Persist draft to IndexedDB only after user actually interacts (prevents blank drafts masking openIssues)
+  useEffect(() => {
+    if (!draftLoaded || duplicateStatus === 'locked' || editingSession) return;
+    const hasInteraction =
+      draftDirtyRef.current ||
+      Boolean(selfiePhoto) ||
+      supervisorApproved ||
+      checklistItems.some((i) => i.status !== 'pending' || i.remarks.trim() !== '') ||
+      appliances.some((a) => a.status !== 'pending' || a.remarks.trim() !== '') ||
+      containers.some((c) => c.status !== 'pending' || c.remarks.trim() !== '');
+    if (!hasInteraction) return;
+    draftDirtyRef.current = true;
+
     const draft: InspectionDraft = {
       id: sessionId,
       inspectionDate,
@@ -298,6 +362,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   }, [
     draftLoaded,
     duplicateStatus,
+    editingSession,
     sessionId,
     inspectionDate,
     lockedOutlet.id,
@@ -466,16 +531,19 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     syncContainersParent(nextConts);
   };
 
-  // Validate before Submit & Lock
-  const validateForSubmit = (): string[] => {
+  // Validate before Submit & Lock (or Save Edited Report)
+  const validateForSubmit = (isEditing = false): string[] => {
     const errors: string[] = [];
     if (!supervisor.name.trim()) {
       errors.push('Supervisor name is missing.');
     }
-    if (duplicateStatus === 'locked') {
+    if (!isEditing && duplicateStatus === 'locked') {
       errors.push(
         'A locked inspection already exists for this outlet, date, and batch.'
       );
+    }
+    if (isEditing && editReason.trim().length < 3) {
+      errors.push('Please enter an Edit Reason (minimum 3 characters) to record in Edit History.');
     }
 
     const pendingItems = checklistItems.filter((i) => i.status === 'pending');
@@ -547,8 +615,58 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     return errors;
   };
 
+  const startEditingSession = (session: InspectionSessionRecord) => {
+    setValidationErrors([]);
+    setSubmitBanner(null);
+    setInspectionDate(session.inspectionDate);
+    setBatchType(session.batchType);
+    setChecklistItems(session.checklistItems.map((i) => ({ ...i })));
+    setAppliances(session.appliances.map((a) => ({ ...a })));
+    setContainers(session.containers.map((c) => ({ ...c })));
+    setSelfiePhoto(session.selfiePhoto);
+    setSelfieCapturedAt(session.selfieCapturedAt);
+    setSupervisorApproved(session.supervisorApproved);
+    setEditingSession(session);
+    setEditReason('');
+    setDraftLoaded(true);
+    setActiveTab('checklist');
+  };
+
+  const handleCancelEdit = () => {
+    setEditingSession(null);
+    setEditReason('');
+    setValidationErrors([]);
+  };
+
+  const handleConfirmDeleteSession = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await deleteSubmittedSession(deleteTarget);
+      setMySessions((prev) => prev.filter((s) => s.id !== deleteTarget.id));
+      if (deleteTarget.id === sessionId) {
+        setDuplicateStatus('none');
+        setEditingSession(null);
+      }
+      setDeleteTarget(null);
+      setSubmitBanner({
+        type: 'success',
+        text: 'Submitted checklist report has been deleted.',
+      });
+    } catch (err) {
+      setSubmitBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to delete report.',
+      });
+      setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const handleSubmitAndLock = async () => {
-    const errors = validateForSubmit();
+    const isEditing = Boolean(editingSession);
+    const errors = validateForSubmit(isEditing);
     setValidationErrors(errors);
     if (errors.length > 0) {
       return;
@@ -556,6 +674,44 @@ export const UserPortal: React.FC<UserPortalProps> = ({
 
     setSubmitting(true);
     setSubmitBanner(null);
+
+    if (editingSession) {
+      try {
+        const res = await editSubmittedSession({
+          previousSession: editingSession,
+          nextChecklistItems: checklistItems,
+          nextAppliances: appliances,
+          nextContainers: containers,
+          nextSelfiePhoto: selfiePhoto,
+          nextSelfieCapturedAt: selfieCapturedAt,
+          editedByName: supervisor.name,
+          editedByEmail: supervisor.email,
+          editedByRole: 'supervisor',
+          reason: editReason.trim(),
+        });
+        setMySessions((prev) =>
+          prev.map((s) => (s.id === res.session.id ? res.session : s))
+        );
+        setEditingSession(null);
+        setEditReason('');
+        setDuplicateStatus('locked');
+        setReportDate(inspectionDate);
+        setSubmitBanner({
+          type: res.synced ? 'success' : 'offline',
+          text: res.synced
+            ? 'Report edited and Edit History updated in Management Tracker.'
+            : 'Edited report saved offline. Will auto-sync when online.',
+        });
+      } catch (err) {
+        setSubmitBanner({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Failed to save edited report.',
+        });
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
 
     const summary: SessionSummary = {
       totalItems: checklistItems.length,
@@ -592,6 +748,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       supervisorApproved: true,
       summary,
       reopenHistory: existingSessionForSlot?.reopenHistory || [],
+      editHistory: existingSessionForSlot?.editHistory || [],
     };
 
     try {
@@ -653,13 +810,20 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       {/* Compact Sticky Header — Arctic Blue & White (Strict Outlet Lock: NO Change Shop button) */}
       <header className="sticky top-0 z-30 border-b border-sky-100 bg-white/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3 sm:px-8">
-          <div className="min-w-0">
-            <span className="font-display text-base font-bold text-sky-700 block truncate">
-              {lockedOutlet.name}
-            </span>
-            <span className="text-xs text-slate-500 block truncate">
-              {supervisor.name} · Field Supervisor
-            </span>
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src="/assets/aistudio/Supervisors_Outlet_Checklist_Badge_5c7b2927.png"
+              alt="SRLB Logo"
+              className="h-9 w-9 rounded-lg object-contain shrink-0"
+            />
+            <div className="min-w-0">
+              <span className="font-display text-base font-bold text-sky-700 block truncate">
+                {lockedOutlet.name}
+              </span>
+              <span className="text-xs text-slate-500 block truncate">
+                {supervisor.name} · Field Supervisor
+              </span>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -778,29 +942,29 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               </div>
             </section>
 
-            {/* Carried-Forward Reminders Banner */}
-            {totalOpenReminders > 0 && duplicateStatus !== 'locked' && (
+            {/* Carried-Forward Next-Day Fail Reminders Banner */}
+            {totalOpenReminders > 0 && (duplicateStatus !== 'locked' || editingSession) && (
               <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 space-y-2">
                 <div className="flex items-center gap-2 font-bold text-amber-900">
                   <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600" />
                   <span>
-                    Carried-Forward Reminders ({totalOpenReminders} unresolved from previous audits)
+                    Next-Day Fail Reminders ({totalOpenReminders} unresolved from previous inspections)
                   </span>
                 </div>
                 <ul className="list-disc pl-5 text-xs space-y-1 text-amber-900">
-                  {openIssues?.openChecklistItems.slice(0, 4).map((it, idx) => (
+                  {openIssues?.openChecklistItems.map((it, idx) => (
                     <li key={`c-${idx}`}>
-                      <strong>{it.title}</strong> ({it.reportedDate}): {it.remarks}
+                      <strong>{it.title}</strong> ({it.batchType === 'morning' ? 'Morning' : 'Evening'} · {it.reportedDate}): {it.remarks || 'Failed previously'}
                     </li>
                   ))}
-                  {openIssues?.openAppliances.slice(0, 4).map((ap, idx) => (
+                  {openIssues?.openAppliances.map((ap, idx) => (
                     <li key={`a-${idx}`}>
-                      <strong>{ap.name}</strong> ({ap.reportedDate}): {ap.remarks}
+                      <strong>{ap.name}</strong> ({ap.reportedDate}): {ap.remarks || 'Equipment issue'}
                     </li>
                   ))}
-                  {openIssues?.openContainers.slice(0, 3).map((cn, idx) => (
+                  {openIssues?.openContainers.map((cn, idx) => (
                     <li key={`cn-${idx}`}>
-                      <strong>{cn.name} Container</strong> ({cn.reportedDate}): {cn.remarks}
+                      <strong>{cn.name} Container</strong> ({cn.reportedDate}): {cn.remarks || 'Container violation'}
                     </li>
                   ))}
                 </ul>
@@ -822,8 +986,40 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               </div>
             )}
 
+            {/* Active Edit Mode Banner */}
+            {editingSession && (
+              <div className="rounded-2xl border border-sky-300 bg-sky-50 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-bold text-sky-950">
+                    <Edit3 className="h-4 w-4 text-sky-700" />
+                    Editing Submitted Report ({editingSession.batchType === 'morning' ? 'Morning Opening' : 'Evening Closing'} · {editingSession.inspectionDate})
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="rounded-lg border border-sky-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Cancel Edit
+                  </button>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-sky-900 mb-1">
+                    Reason for Editing (Required · Tracked in Edit History)
+                  </label>
+                  <input
+                    type="text"
+                    value={editReason}
+                    onChange={(e) => setEditReason(e.target.value)}
+                    placeholder="e.g., Corrected item #4 remarks or updated appliance status"
+                    maxLength={200}
+                    className="w-full min-h-[42px] rounded-xl border border-sky-200 bg-white px-3 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+            )}
+
             {/* Reopened Notice */}
-            {duplicateStatus === 'reopened' && existingSessionForSlot && (
+            {duplicateStatus === 'reopened' && existingSessionForSlot && !editingSession && (
               <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 space-y-1">
                 <div className="flex items-center gap-2 font-bold">
                   <Unlock className="h-4 w-4 text-amber-700" />
@@ -850,32 +1046,54 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               </div>
             )}
 
-            {/* Locked Gate */}
-            {duplicateStatus === 'locked' ? (
+            {/* Locked Gate (with Edit & Delete options) */}
+            {duplicateStatus === 'locked' && !editingSession ? (
               <div className="rounded-2xl border border-sky-200 bg-white p-6 text-center space-y-4">
                 <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-sky-50 text-sky-600">
                   <Lock className="h-6 w-6" />
                 </div>
                 <div>
                   <h2 className="font-display text-lg font-bold text-slate-900">
-                    Inspection Locked for {formatReadableDate(inspectionDate)}
+                    Inspection Submitted for {formatReadableDate(inspectionDate)}
                   </h2>
                   <p className="mt-1 text-sm text-slate-600">
                     {lockedOutlet.name} ·{' '}
-                    {batchType === 'morning' ? 'Morning Opening' : 'Evening Closing'} has already been submitted and locked. Only Management can reopen a locked session.
+                    {batchType === 'morning' ? 'Morning Opening' : 'Evening Closing'} has been submitted. You can view, edit (tracked in Edit History), or delete this report.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setReportDate(inspectionDate);
-                    setActiveTab('reports');
-                  }}
-                  className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700"
-                >
-                  <FileBarChart2 className="h-4 w-4" />
-                  View Single-Shop Report
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportDate(inspectionDate);
+                      setActiveTab('reports');
+                    }}
+                    className="inline-flex min-h-[46px] items-center gap-2 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700"
+                  >
+                    <FileBarChart2 className="h-4 w-4" />
+                    View Report
+                  </button>
+                  {existingSessionForSlot && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => startEditingSession(existingSessionForSlot)}
+                        className="inline-flex min-h-[46px] items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-5 text-sm font-semibold text-sky-800 hover:bg-sky-100"
+                      >
+                        <Edit3 className="h-4 w-4" />
+                        Edit Report
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(existingSessionForSlot)}
+                        className="inline-flex min-h-[46px] items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-5 text-sm font-semibold text-red-700 hover:bg-red-100"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                        Delete
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             ) : (
               /* Checklist Items List */
@@ -1207,13 +1425,17 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               morningSession={reportMorning}
               eveningSession={reportEvening}
               theme="blue"
+              canEdit
+              canDelete
+              onEditSession={startEditingSession}
+              onDeleteSession={(session) => setDeleteTarget(session)}
             />
           </div>
         )}
       </main>
 
-      {/* Sticky Bottom Submit & Lock Bar */}
-      {activeTab === 'checklist' && duplicateStatus !== 'locked' && (
+      {/* Sticky Bottom Submit & Lock / Save Edit Bar */}
+      {activeTab === 'checklist' && (duplicateStatus !== 'locked' || Boolean(editingSession)) && (
         <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 p-3.5 backdrop-blur-md pb-safe">
           <div className="mx-auto flex max-w-5xl items-center justify-between gap-4">
             <div className="min-w-0">
@@ -1223,6 +1445,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               </p>
               <p className="text-xs font-semibold text-slate-900 truncate">
                 {lockedOutlet.name}
+                {editingSession ? ' · Editing Report' : ''}
               </p>
             </div>
             <button
@@ -1231,9 +1454,63 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               onClick={handleSubmitAndLock}
               className="min-h-[48px] shrink-0 inline-flex items-center gap-2 rounded-xl bg-sky-600 px-6 text-sm font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-60 transition-colors"
             >
-              <Lock className="h-4 w-4" />
-              {submitting ? 'Submitting…' : 'Submit & Lock'}
+              {editingSession ? <Edit3 className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
+              {submitting
+                ? 'Saving…'
+                : editingSession
+                ? 'Save Edited Report'
+                : 'Submit & Lock'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Report Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-lg font-bold text-slate-900">
+                  Delete Submitted Checklist?
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  {deleteTarget.outletName} ·{' '}
+                  {deleteTarget.batchType === 'morning'
+                    ? 'Morning Opening'
+                    : 'Evening Closing'}{' '}
+                  ({deleteTarget.inspectionDate})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <p className="text-sm text-slate-600">
+              This will permanently remove the submitted checklist report from your device and Management Tracker.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="min-h-[44px] rounded-xl border border-slate-200 px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDeleteSession}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-red-600 px-5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deleting ? 'Deleting…' : 'Confirm Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}
