@@ -28,6 +28,8 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
 }) => {
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [unauthorizedDomain, setUnauthorizedDomain] = useState('');
+  const [domainCopied, setDomainCopied] = useState(false);
   const [chosenOutletId, setChosenOutletId] = useState<string>('');
   const [showAddShop, setShowAddShop] = useState(false);
   const [newShopName, setNewShopName] = useState('');
@@ -36,18 +38,39 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
+    setUnauthorizedDomain('');
     setSigningIn(true);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
+      const code = (err as { code?: string })?.code || '';
       const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      setAuthError(
-        msg.includes('popup-closed')
-          ? 'Sign-in popup was closed. Please complete Google Sign-In to continue.'
-          : msg
-      );
+      if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setUnauthorizedDomain(host);
+        setAuthError(
+          `This web app domain (${host}) is not yet authorized for Firebase Google Sign-In.`
+        );
+      } else if (code === 'auth/popup-closed-by-user' || msg.includes('popup-closed')) {
+        setAuthError('Sign-in popup was closed. Please complete Google Sign-In to continue.');
+      } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+        setAuthError('Sign-in popup was blocked by the browser. Please allow popups for this site and try again.');
+      } else {
+        setAuthError(msg);
+      }
     } finally {
       setSigningIn(false);
+    }
+  };
+
+  const handleCopyDomain = async () => {
+    if (!unauthorizedDomain) return;
+    try {
+      await navigator.clipboard.writeText(unauthorizedDomain);
+      setDomainCopied(true);
+      setTimeout(() => setDomainCopied(false), 2000);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -112,9 +135,30 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
             </p>
 
             {authError && (
-              <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-700">
-                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>{authError}</span>
+              <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-800 space-y-2">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{authError}</span>
+                </div>
+                {unauthorizedDomain && (
+                  <div className="pl-6 space-y-2 text-xs text-red-700">
+                    <p>
+                      Add this domain in <strong>Firebase Console → Authentication → Settings → Authorized domains</strong>:
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 rounded-lg bg-white border border-red-200 px-2.5 py-1.5 font-mono text-[11px] text-slate-900 truncate">
+                        {unauthorizedDomain}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopyDomain}
+                        className="shrink-0 rounded-lg bg-red-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-red-700"
+                      >
+                        {domainCopied ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
