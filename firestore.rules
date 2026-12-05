@@ -1,0 +1,238 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all unmatched paths by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == 'admin@sreerajlassibar.in' && request.auth.token.email_verified == true)
+      );
+    }
+
+    function isValidOutlet(data) {
+      return data.keys().hasAll(['id', 'number', 'name', 'shortName', 'isDefault', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'number', 'name', 'shortName', 'isDefault', 'createdBy', 'createdAt', 'authPin']) &&
+        isValidId(data.id) &&
+        data.number is number && data.number >= 1 && data.number <= 500 &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.shortName is string && data.shortName.size() >= 2 && data.shortName.size() <= 60 &&
+        data.isDefault is bool &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 100 &&
+        data.createdAt is timestamp &&
+        (!('authPin' in data) || (data.authPin is string && data.authPin.size() <= 16));
+    }
+
+    function isValidChecklistConfig(data) {
+      return data.keys().hasAll(['id', 'items', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'items', 'updatedBy', 'updatedAt', 'authPin']) &&
+        data.id in ['appliances', 'containers'] &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 60 &&
+        data.items[0] is map &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 100 &&
+        data.updatedAt is timestamp &&
+        (!('authPin' in data) || (data.authPin is string && data.authPin.size() <= 16));
+    }
+
+    function isValidInspectionSession(data) {
+      return data.keys().hasAll([
+          'id', 'inspectionDate', 'outletId', 'outletName', 'batchType',
+          'supervisorUid', 'supervisorName', 'supervisorEmail', 'status',
+          'submittedAt', 'originalSubmittedAtIso', 'updatedAt',
+          'checklistItems', 'appliances', 'containers',
+          'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved',
+          'summary', 'reopenHistory'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'inspectionDate', 'outletId', 'outletName', 'batchType',
+          'supervisorUid', 'supervisorName', 'supervisorEmail', 'status',
+          'submittedAt', 'originalSubmittedAtIso', 'updatedAt',
+          'checklistItems', 'appliances', 'containers',
+          'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved',
+          'summary', 'reopenHistory', 'reopenPin'
+        ]) &&
+        isValidId(data.id) &&
+        data.inspectionDate is string && data.inspectionDate.size() == 10 && data.inspectionDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        isValidId(data.outletId) &&
+        data.outletName is string && data.outletName.size() >= 2 && data.outletName.size() <= 100 &&
+        data.batchType in ['morning', 'evening'] &&
+        data.supervisorUid is string && data.supervisorUid.size() >= 4 && data.supervisorUid.size() <= 128 &&
+        data.supervisorName is string && data.supervisorName.size() >= 1 && data.supervisorName.size() <= 100 &&
+        data.supervisorEmail is string && data.supervisorEmail.size() >= 3 && data.supervisorEmail.size() <= 160 &&
+        data.status in ['locked', 'reopened'] &&
+        data.submittedAt is timestamp &&
+        data.originalSubmittedAtIso is string && data.originalSubmittedAtIso.size() >= 10 && data.originalSubmittedAtIso.size() <= 40 &&
+        data.updatedAt is timestamp &&
+        data.checklistItems is list && data.checklistItems.size() >= 17 && data.checklistItems.size() <= 30 &&
+        data.checklistItems[0] is map &&
+        data.appliances is list && data.appliances.size() >= 1 && data.appliances.size() <= 60 &&
+        data.appliances[0] is map &&
+        data.containers is list && data.containers.size() >= 1 && data.containers.size() <= 60 &&
+        data.containers[0] is map &&
+        data.selfiePhoto is string && data.selfiePhoto.size() >= 20 && data.selfiePhoto.size() <= 220000 &&
+        data.selfieCapturedAt is string && data.selfieCapturedAt.size() >= 10 && data.selfieCapturedAt.size() <= 40 &&
+        data.supervisorApproved is bool && data.supervisorApproved == true &&
+        data.summary is map &&
+        data.reopenHistory is list && data.reopenHistory.size() <= 20 &&
+        (!('reopenPin' in data) || (data.reopenPin is string && data.reopenPin.size() <= 16));
+    }
+
+    function isValidOutletOpenIssues(data) {
+      return data.keys().hasAll(['outletId', 'updatedAt', 'openChecklistItems', 'openAppliances', 'openContainers']) &&
+        data.keys().hasOnly(['outletId', 'updatedAt', 'openChecklistItems', 'openAppliances', 'openContainers']) &&
+        isValidId(data.outletId) &&
+        data.updatedAt is timestamp &&
+        data.openChecklistItems is list && data.openChecklistItems.size() <= 30 &&
+        data.openAppliances is list && data.openAppliances.size() <= 30 &&
+        data.openContainers is list && data.openContainers.size() <= 20;
+    }
+
+    // Admin UID registry
+    match /admins/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Outlets directory (15 default + custom shops, shop names only)
+    match /outlets/{outletId} {
+      allow get: if isValidId(outletId) && (resource == null || resource.data.number >= 1);
+      allow list: if resource.data.number >= 1 && request.query.limit != null && request.query.limit <= 50;
+      allow create: if isValidId(outletId) &&
+        isValidOutlet(incoming()) &&
+        incoming().id == outletId &&
+        incoming().createdAt == request.time &&
+        (isVerifiedUser() || ('authPin' in incoming() && incoming().authPin == '3560'));
+      allow update: if isValidId(outletId) &&
+        isValidOutlet(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'shortName', 'authPin']) &&
+        (isVerifiedUser() || ('authPin' in incoming() && incoming().authPin == '3560'));
+      allow delete: if false;
+    }
+
+    // Shared checklist sub-items configuration (appliances, containers)
+    match /checklist_configs/{configId} {
+      allow get: if configId in ['appliances', 'containers'] && (resource == null || resource.data.id == configId);
+      allow list: if resource.data.id in ['appliances', 'containers'] && request.query.limit != null && request.query.limit <= 10;
+      allow create: if configId in ['appliances', 'containers'] &&
+        isValidChecklistConfig(incoming()) &&
+        incoming().id == configId &&
+        incoming().updatedAt == request.time &&
+        (isVerifiedUser() || ('authPin' in incoming() && incoming().authPin == '3560'));
+      allow update: if configId in ['appliances', 'containers'] &&
+        isValidChecklistConfig(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedBy', 'updatedAt', 'authPin']) &&
+        (isVerifiedUser() || ('authPin' in incoming() && incoming().authPin == '3560'));
+      allow delete: if false;
+    }
+
+    // Daily inspection sessions (Morning Opening & Evening Closing)
+    match /inspection_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (
+        resource == null ||
+        isSignedIn() ||
+        (resource.data.status in ['locked', 'reopened'] && resource.data.inspectionDate is string)
+      );
+      allow list: if (
+        (isSignedIn() && resource.data.supervisorUid == request.auth.uid) ||
+        resource.data.inspectionDate is string
+      ) && request.query.limit != null && request.query.limit <= 100;
+      allow create: if isValidId(sessionId) &&
+        isVerifiedUser() &&
+        isValidInspectionSession(incoming()) &&
+        incoming().id == sessionId &&
+        incoming().supervisorUid == request.auth.uid &&
+        incoming().status == 'locked' &&
+        incoming().submittedAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId) &&
+        isValidInspectionSession(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().inspectionDate == existing().inspectionDate &&
+        incoming().outletId == existing().outletId &&
+        incoming().outletName == existing().outletName &&
+        incoming().batchType == existing().batchType &&
+        incoming().supervisorUid == existing().supervisorUid &&
+        incoming().submittedAt == existing().submittedAt &&
+        incoming().originalSubmittedAtIso == existing().originalSubmittedAtIso &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Supervisor re-submits a reopened session
+          (
+            isVerifiedUser() &&
+            existing().supervisorUid == request.auth.uid &&
+            existing().status == 'reopened' &&
+            incoming().status == 'locked' &&
+            incoming().reopenHistory == existing().reopenHistory &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'updatedAt', 'checklistItems', 'appliances', 'containers',
+              'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved', 'summary',
+              'supervisorName', 'supervisorEmail', 'reopenPin'
+            ])
+          ) ||
+          // Action 2: Management Reopen with PIN 3560 (immutable audit answers & original timestamp)
+          (
+            existing().status == 'locked' &&
+            incoming().status == 'reopened' &&
+            'reopenPin' in incoming() &&
+            incoming().reopenPin == '3560' &&
+            incoming().checklistItems == existing().checklistItems &&
+            incoming().appliances == existing().appliances &&
+            incoming().containers == existing().containers &&
+            incoming().selfiePhoto == existing().selfiePhoto &&
+            incoming().selfieCapturedAt == existing().selfieCapturedAt &&
+            incoming().supervisorApproved == existing().supervisorApproved &&
+            incoming().summary == existing().summary &&
+            incoming().reopenHistory.size() == existing().reopenHistory.size() + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reopenHistory', 'updatedAt', 'reopenPin'
+            ])
+          ) ||
+          // Action 3: Authenticated Admin override
+          isAdmin()
+        );
+      allow delete: if false;
+    }
+
+    // Carried-forward unresolved issues per outlet (zero PII)
+    match /outlet_open_issues/{outletId} {
+      allow get: if isValidId(outletId) && (resource == null || resource.data.outletId == outletId);
+      allow list: if resource.data.outletId is string && request.query.limit != null && request.query.limit <= 50;
+      allow create, update: if isValidId(outletId) &&
+        isVerifiedUser() &&
+        isValidOutletOpenIssues(incoming()) &&
+        incoming().outletId == outletId &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

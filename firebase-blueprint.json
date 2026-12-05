@@ -1,0 +1,129 @@
+{
+  "entities": {
+    "Outlet": {
+      "title": "Outlet",
+      "description": "Sreeraj Lassi Bar outlet entry (shop names only, no POC names or phone numbers).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "number": { "type": "number" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "shortName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "isDefault": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "authPin": { "type": "string", "maxLength": 16 }
+      },
+      "required": ["id", "number", "name", "shortName", "isDefault", "createdBy", "createdAt"]
+    },
+    "ChecklistConfig": {
+      "title": "ChecklistConfig",
+      "description": "Shared customizable item list for Home Appliances & Machineries or Food Storage & Containers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["appliances", "containers"] },
+        "items": { "type": "array", "description": "Bounded list of up to 60 items." },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "authPin": { "type": "string", "maxLength": 16 }
+      },
+      "required": ["id", "items", "updatedBy", "updatedAt"]
+    },
+    "InspectionSession": {
+      "title": "InspectionSession",
+      "description": "Locked or reopened daily Morning Opening or Evening Closing inspection session for a single outlet.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "inspectionDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "outletId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "outletName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "batchType": { "type": "string", "enum": ["morning", "evening"] },
+        "supervisorUid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "supervisorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "supervisorEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["locked", "reopened"] },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "originalSubmittedAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "checklistItems": { "type": "array" },
+        "appliances": { "type": "array" },
+        "containers": { "type": "array" },
+        "selfiePhoto": { "type": "string", "minLength": 20, "maxLength": 220000 },
+        "selfieCapturedAt": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "supervisorApproved": { "type": "boolean" },
+        "summary": { "type": "object" },
+        "reopenHistory": { "type": "array" },
+        "reopenPin": { "type": "string", "maxLength": 16 }
+      },
+      "required": [
+        "id",
+        "inspectionDate",
+        "outletId",
+        "outletName",
+        "batchType",
+        "supervisorUid",
+        "supervisorName",
+        "supervisorEmail",
+        "status",
+        "submittedAt",
+        "originalSubmittedAtIso",
+        "updatedAt",
+        "checklistItems",
+        "appliances",
+        "containers",
+        "selfiePhoto",
+        "selfieCapturedAt",
+        "supervisorApproved",
+        "summary",
+        "reopenHistory"
+      ]
+    },
+    "OutletOpenIssues": {
+      "title": "OutletOpenIssues",
+      "description": "Carried-forward unresolved Fail items, equipment maintenance issues, and container violations for an outlet.",
+      "type": "object",
+      "properties": {
+        "outletId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "openChecklistItems": { "type": "array" },
+        "openAppliances": { "type": "array" },
+        "openContainers": { "type": "array" }
+      },
+      "required": ["outletId", "updatedAt", "openChecklistItems", "openAppliances", "openContainers"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Optional Google-authenticated management account marker.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/outlets/{outletId}": {
+      "schema": { "$ref": "#/entities/Outlet" },
+      "description": "Directory of Sreeraj Lassi Bar outlets."
+    },
+    "/checklist_configs/{configId}": {
+      "schema": { "$ref": "#/entities/ChecklistConfig" },
+      "description": "Customizable appliances and containers configurations."
+    },
+    "/inspection_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/InspectionSession" },
+      "description": "Submitted Morning and Evening inspection sessions indexed by inspectionDate, outletId, batchType, and supervisorEmail."
+    },
+    "/outlet_open_issues/{outletId}": {
+      "schema": { "$ref": "#/entities/OutletOpenIssues" },
+      "description": "Unresolved issues carried forward to future inspections for each outlet."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized admin UID registry."
+    }
+  }
+}
