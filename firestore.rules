@@ -73,7 +73,7 @@ service cloud.firestore {
           'id', 'inspectionDate', 'outletId', 'outletName', 'batchType',
           'supervisorUid', 'supervisorName', 'supervisorEmail', 'status',
           'submittedAt', 'originalSubmittedAtIso', 'updatedAt',
-          'checklistItems', 'appliances', 'containers',
+          'checklistItems', 'appliances', 'containers', 'absentStaff',
           'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved',
           'summary', 'reopenHistory', 'editHistory', 'reopenPin', 'editPin'
         ]) &&
@@ -95,7 +95,9 @@ service cloud.firestore {
         data.appliances[0] is map &&
         data.containers is list && data.containers.size() >= 1 && data.containers.size() <= 60 &&
         data.containers[0] is map &&
+        (!('absentStaff' in data) || (data.absentStaff is list && data.absentStaff.size() <= 40)) &&
         data.selfiePhoto is string && data.selfiePhoto.size() >= 20 && data.selfiePhoto.size() <= 220000 &&
+        data.selfiePhoto.matches('^data:image/.*') &&
         data.selfieCapturedAt is string && data.selfieCapturedAt.size() >= 10 && data.selfieCapturedAt.size() <= 40 &&
         data.supervisorApproved is bool && data.supervisorApproved == true &&
         data.summary is map &&
@@ -206,7 +208,7 @@ service cloud.firestore {
             incoming().status == 'locked' &&
             incoming().reopenHistory == existing().reopenHistory &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'updatedAt', 'checklistItems', 'appliances', 'containers',
+              'status', 'updatedAt', 'checklistItems', 'appliances', 'containers', 'absentStaff',
               'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved', 'summary',
               'supervisorName', 'supervisorEmail', 'editHistory', 'reopenPin'
             ])
@@ -221,7 +223,7 @@ service cloud.firestore {
             'editHistory' in incoming() &&
             incoming().editHistory.size() >= 1 &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'updatedAt', 'checklistItems', 'appliances', 'containers',
+              'updatedAt', 'checklistItems', 'appliances', 'containers', 'absentStaff',
               'selfiePhoto', 'selfieCapturedAt', 'supervisorApproved', 'summary',
               'supervisorName', 'supervisorEmail', 'editHistory'
             ])
@@ -250,7 +252,7 @@ service cloud.firestore {
             'editHistory' in incoming() &&
             incoming().editHistory.size() >= 1 &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'updatedAt', 'checklistItems', 'appliances', 'containers',
+              'status', 'updatedAt', 'checklistItems', 'appliances', 'containers', 'absentStaff',
               'summary', 'editHistory', 'editPin'
             ])
           )

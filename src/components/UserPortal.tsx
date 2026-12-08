@@ -3,13 +3,11 @@ import { signOut } from 'firebase/auth';
 import {
   AlertTriangle,
   BookOpen,
-  Camera,
   Check,
   ChevronRight,
   ClipboardList,
   Edit3,
   FileBarChart2,
-  Image as ImageIcon,
   Lock,
   LogOut,
   Minus,
@@ -41,6 +39,7 @@ import {
 import { auth } from '../services/firebase';
 import { getDraft, saveDraft } from '../services/offlineDb';
 import {
+  AbsentStaffEntry,
   ApplianceEntry,
   BatchType,
   ChecklistItemEntry,
@@ -51,11 +50,11 @@ import {
   InspectionSessionRecord,
   Outlet,
   OutletOpenIssues,
+  PhotoEvidence,
   SessionSummary,
   SupervisorUser,
 } from '../types/audit';
 import {
-  compressImageFile,
   formatReadableDate,
   getTodayDateString,
   slugifyId,
@@ -63,6 +62,8 @@ import {
 import { ContainersSubChecklistModal } from './ContainersSubChecklistModal';
 import { EquipmentSubChecklistModal } from './EquipmentSubChecklistModal';
 import { GuideTourModal } from './GuideTourModal';
+import { MorningAttendanceCard } from './MorningAttendanceCard';
+import { MultiPhotoEvidenceEditor } from './MultiPhotoEvidenceEditor';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SelfieVerificationCard } from './SelfieVerificationCard';
 import { ShopAuditReportView } from './ShopAuditReportView';
@@ -105,6 +106,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   const [checklistItems, setChecklistItems] = useState<ChecklistItemEntry[]>([]);
   const [appliances, setAppliances] = useState<ApplianceEntry[]>([]);
   const [containers, setContainers] = useState<ContainerEntry[]>([]);
+  const [absentStaff, setAbsentStaff] = useState<AbsentStaffEntry[]>([]);
   const [selfiePhoto, setSelfiePhoto] = useState('');
   const [selfieCapturedAt, setSelfieCapturedAt] = useState('');
   const [supervisorApproved, setSupervisorApproved] = useState(false);
@@ -127,6 +129,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<InspectionSessionRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const draftDirtyRef = useRef(false);
+  const validationRef = useRef<HTMLDivElement | null>(null);
 
   const sessionId = `${inspectionDate}__${lockedOutlet.id}__${batchType}`;
 
@@ -202,6 +205,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
         setChecklistItems(draft.checklistItems);
         setAppliances(draft.appliances);
         setContainers(draft.containers);
+        setAbsentStaff(draft.absentStaff || []);
         setSelfiePhoto(draft.selfiePhoto);
         setSelfieCapturedAt(draft.selfieCapturedAt);
         setSupervisorApproved(draft.supervisorApproved);
@@ -213,6 +217,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
         setChecklistItems(existingSessionForSlot.checklistItems);
         setAppliances(existingSessionForSlot.appliances);
         setContainers(existingSessionForSlot.containers);
+        setAbsentStaff(existingSessionForSlot.absentStaff || []);
         setSelfiePhoto(existingSessionForSlot.selfiePhoto);
         setSelfieCapturedAt(existingSessionForSlot.selfieCapturedAt);
         setSupervisorApproved(existingSessionForSlot.supervisorApproved);
@@ -229,6 +234,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
           status: 'pending',
           remarks: '',
           photoThumbnail: '',
+          photoEvidences: [],
           carriedForwardWarning: Boolean(match),
           carriedForwardNote: match
             ? `${match.reportedDate}: ${match.remarks || 'Failed in previous inspection'}`
@@ -245,6 +251,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
           status: 'pending',
           remarks: '',
           photoThumbnail: '',
+          photoEvidences: [],
           carriedForwardWarning: Boolean(match),
           carriedForwardNote: match
             ? `${match.reportedDate}: ${match.remarks || 'Issue reported previously'}`
@@ -270,6 +277,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       setChecklistItems(initialItems);
       setAppliances(initialApps);
       setContainers(initialConts);
+      setAbsentStaff([]);
       setSelfiePhoto('');
       setSelfieCapturedAt('');
       setSupervisorApproved(false);
@@ -335,6 +343,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       draftDirtyRef.current ||
       Boolean(selfiePhoto) ||
       supervisorApproved ||
+      absentStaff.length > 0 ||
       checklistItems.some((i) => i.status !== 'pending' || i.remarks.trim() !== '') ||
       appliances.some((a) => a.status !== 'pending' || a.remarks.trim() !== '') ||
       containers.some((c) => c.status !== 'pending' || c.remarks.trim() !== '');
@@ -353,6 +362,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       checklistItems,
       appliances,
       containers,
+      absentStaff,
       selfiePhoto,
       selfieCapturedAt,
       supervisorApproved,
@@ -374,6 +384,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     checklistItems,
     appliances,
     containers,
+    absentStaff,
     selfiePhoto,
     selfieCapturedAt,
     supervisorApproved,
@@ -457,18 +468,14 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     );
   };
 
-  const handleItemPhoto = async (order: number, file?: File) => {
-    if (!file) return;
-    try {
-      const compressed = await compressImageFile(file, {
-        maxWidth: 420,
-        quality: 0.58,
-        maxBytes: 35000,
-      });
-      updateItem(order, { photoThumbnail: compressed });
-    } catch (err) {
-      console.error('Failed to compress checklist photo:', err);
+  const getItemEvidences = (item: ChecklistItemEntry): PhotoEvidence[] => {
+    if (item.photoEvidences && item.photoEvidences.length > 0) {
+      return item.photoEvidences;
     }
+    if (item.photoThumbnail) {
+      return [{ id: 'legacy-1', photoUrl: item.photoThumbnail, remark: '' }];
+    }
+    return [];
   };
 
   const handleAddCustomAppliance = (name: string) => {
@@ -605,11 +612,25 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       );
     }
 
-    if (!selfiePhoto) {
-      errors.push('Supervisor live selfie photo is required.');
+    if (!selfiePhoto || !selfiePhoto.startsWith('data:image/')) {
+      errors.push('Supervisor live selfie image is mandatory. Capture your selfie before submitting.');
     }
     if (!supervisorApproved) {
       errors.push('Final Supervisor Approval checkbox must be checked.');
+    }
+
+    if (batchType === 'morning') {
+      const incompleteAbsent = absentStaff.filter((st) => {
+        const hasName = st.absentName.trim().length > 0;
+        const idSuffix = st.staffId.replace(/^SRLB/i, '').trim();
+        const hasId = idSuffix.length > 0;
+        return (hasName && !hasId) || (!hasName && hasId) || (!hasName && !hasId);
+      });
+      if (incompleteAbsent.length > 0) {
+        errors.push(
+          'Each added Absent Staff entry must include both Absent Name and Staff ID (SRLB...) — or remove unused empty rows.'
+        );
+      }
     }
 
     return errors;
@@ -623,6 +644,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     setChecklistItems(session.checklistItems.map((i) => ({ ...i })));
     setAppliances(session.appliances.map((a) => ({ ...a })));
     setContainers(session.containers.map((c) => ({ ...c })));
+    setAbsentStaff((session.absentStaff || []).map((st) => ({ ...st })));
     setSelfiePhoto(session.selfiePhoto);
     setSelfieCapturedAt(session.selfieCapturedAt);
     setSupervisorApproved(session.supervisorApproved);
@@ -669,8 +691,28 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     const errors = validateForSubmit(isEditing);
     setValidationErrors(errors);
     if (errors.length > 0) {
+      setTimeout(() => {
+        validationRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'center',
+        });
+      }, 60);
       return;
     }
+
+    const normalizedAbsentStaff: AbsentStaffEntry[] =
+      batchType === 'morning'
+        ? absentStaff
+            .filter((st) => st.absentName.trim())
+            .map((st) => {
+              const upperId = st.staffId.trim().toUpperCase();
+              return {
+                id: st.id,
+                absentName: st.absentName.trim(),
+                staffId: upperId.startsWith('SRLB') ? upperId : `SRLB${upperId}`,
+              };
+            })
+        : [];
 
     setSubmitting(true);
     setSubmitBanner(null);
@@ -682,6 +724,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
           nextChecklistItems: checklistItems,
           nextAppliances: appliances,
           nextContainers: containers,
+          nextAbsentStaff: normalizedAbsentStaff,
           nextSelfiePhoto: selfiePhoto,
           nextSelfieCapturedAt: selfieCapturedAt,
           editedByName: supervisor.name,
@@ -743,6 +786,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       checklistItems,
       appliances,
       containers,
+      absentStaff: normalizedAbsentStaff,
       selfiePhoto,
       selfieCapturedAt,
       supervisorApproved: true,
@@ -1096,8 +1140,15 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                 </div>
               </div>
             ) : (
-              /* Checklist Items List */
+              /* Morning Attendance + Checklist Items List */
               <div className="space-y-3">
+                {batchType === 'morning' && (
+                  <MorningAttendanceCard
+                    entries={absentStaff}
+                    onChange={setAbsentStaff}
+                  />
+                )}
+
                 {checklistItems.map((item) => {
                   const template = (
                     batchType === 'morning'
@@ -1204,6 +1255,11 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                       )}
 
                       {/* Exactly 3 large easy-to-tap status buttons: Pass, Fail, N/A */}
+                      {template?.hasSelfieVerification && !selfiePhoto.startsWith('data:image/') && (
+                        <p className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
+                          Capture your supervisor selfie above to unlock Pass &amp; submit the report.
+                        </p>
+                      )}
                       <div className="grid grid-cols-3 gap-2.5">
                         {(
                           [
@@ -1241,10 +1297,15 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                         ).map((btn) => {
                           const Icon = btn.icon;
                           const isActive = item.status === btn.status;
+                          const blockedBySelfie =
+                            Boolean(template?.hasSelfieVerification) &&
+                            !selfiePhoto.startsWith('data:image/') &&
+                            btn.status !== 'fail';
                           return (
                             <button
                               key={btn.status}
                               type="button"
+                              disabled={blockedBySelfie}
                               onClick={() =>
                                 updateItem(item.order, {
                                   status: btn.status,
@@ -1252,7 +1313,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                                     btn.status === 'pass' ? '' : item.remarks,
                                 })
                               }
-                              className={`flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border text-sm font-semibold transition-colors ${
+                              className={`flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border text-sm font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                                 isActive ? btn.active : btn.idle
                               }`}
                             >
@@ -1263,7 +1324,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                         })}
                       </div>
 
-                      {/* Mandatory Remarks / Reason + Optional Fail Photo Evidence */}
+                      {/* Mandatory Remarks / Reason + Multi-Photo Fail Evidence */}
                       {needsRemarks && (
                         <div
                           className={`rounded-xl border p-3 space-y-2.5 ${
@@ -1299,59 +1360,16 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                           />
 
                           {item.status === 'fail' && (
-                            <div className="flex flex-wrap items-center gap-2">
-                              <label className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                                <Camera className="h-3.5 w-3.5" />
-                                Camera Evidence
-                                <input
-                                  type="file"
-                                  accept="image/*"
-                                  capture="environment"
-                                  className="hidden"
-                                  onChange={(e) =>
-                                    handleItemPhoto(
-                                      item.order,
-                                      e.target.files?.[0]
-                                    )
-                                  }
-                                />
-                              </label>
-                              <label className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                                <ImageIcon className="h-3.5 w-3.5" />
-                                Gallery
-                                <input
-                                  type="file"
-                                  accept="image/*"
-                                  className="hidden"
-                                  onChange={(e) =>
-                                    handleItemPhoto(
-                                      item.order,
-                                      e.target.files?.[0]
-                                    )
-                                  }
-                                />
-                              </label>
-                              {item.photoThumbnail && (
-                                <div className="flex items-center gap-2">
-                                  <img
-                                    src={item.photoThumbnail}
-                                    alt={`Evidence for #${item.order}`}
-                                    className="h-11 w-11 rounded-lg object-cover border border-slate-200"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      updateItem(item.order, {
-                                        photoThumbnail: '',
-                                      })
-                                    }
-                                    className="text-xs font-medium text-red-600 hover:underline"
-                                  >
-                                    Remove
-                                  </button>
-                                </div>
-                              )}
-                            </div>
+                            <MultiPhotoEvidenceEditor
+                              evidences={getItemEvidences(item)}
+                              labelPrefix={`Item #${item.order}`}
+                              onChange={(nextEvidences) =>
+                                updateItem(item.order, {
+                                  photoEvidences: nextEvidences,
+                                  photoThumbnail: nextEvidences[0]?.photoUrl || '',
+                                })
+                              }
+                            />
                           )}
                         </div>
                       )}
@@ -1361,7 +1379,10 @@ export const UserPortal: React.FC<UserPortalProps> = ({
 
                 {/* Validation Error Summary */}
                 {validationErrors.length > 0 && (
-                  <div className="rounded-2xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 space-y-1.5">
+                  <div
+                    ref={validationRef}
+                    className="rounded-2xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 space-y-1.5"
+                  >
                     <p className="font-bold">
                       Complete these requirements before Submit &amp; Lock:
                     </p>
@@ -1440,8 +1461,12 @@ export const UserPortal: React.FC<UserPortalProps> = ({
           <div className="mx-auto flex max-w-5xl items-center justify-between gap-4">
             <div className="min-w-0">
               <p className="text-xs text-slate-500 tabular-nums">
-                {completedCount}/{checklistItems.length} items · Selfie{' '}
-                {selfiePhoto ? 'captured' : 'pending'}
+                {completedCount}/{checklistItems.length} items ·{' '}
+                {selfiePhoto.startsWith('data:image/') ? (
+                  <span className="font-semibold text-emerald-700">Selfie ready</span>
+                ) : (
+                  <span className="font-semibold text-red-600">Selfie required</span>
+                )}
               </p>
               <p className="text-xs font-semibold text-slate-900 truncate">
                 {lockedOutlet.name}

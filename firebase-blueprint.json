@@ -49,6 +49,7 @@
         "checklistItems": { "type": "array" },
         "appliances": { "type": "array" },
         "containers": { "type": "array" },
+        "absentStaff": { "type": "array" },
         "selfiePhoto": { "type": "string", "minLength": 20, "maxLength": 220000 },
         "selfieCapturedAt": { "type": "string", "minLength": 10, "maxLength": 40 },
         "supervisorApproved": { "type": "boolean" },

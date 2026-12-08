@@ -1,4 +1,5 @@
 import {
+  AbsentStaffEntry,
   ApplianceEntry,
   ChecklistItemEntry,
   ContainerEntry,
@@ -51,7 +52,8 @@ export function computeEditChangesSummary(
   nextChecklist: ChecklistItemEntry[],
   nextAppliances: ApplianceEntry[],
   nextContainers: ContainerEntry[],
-  nextSelfiePhoto?: string
+  nextSelfiePhoto?: string,
+  nextAbsentStaff?: AbsentStaffEntry[]
 ): string[] {
   const changes: string[] = [];
 
@@ -63,14 +65,19 @@ export function computeEditChangesSummary(
     const statusChanged = prevItem.status !== nextItem.status;
     const remarksChanged =
       (prevItem.remarks || '').trim() !== (nextItem.remarks || '').trim();
+    const prevPhotos = prevItem.photoEvidences?.length || (prevItem.photoThumbnail ? 1 : 0);
+    const nextPhotos = nextItem.photoEvidences?.length || (nextItem.photoThumbnail ? 1 : 0);
     const photoChanged =
+      prevPhotos !== nextPhotos ||
+      JSON.stringify(prevItem.photoEvidences || []) !==
+        JSON.stringify(nextItem.photoEvidences || []) ||
       (prevItem.photoThumbnail || '') !== (nextItem.photoThumbnail || '');
 
     if (statusChanged || remarksChanged || photoChanged) {
       const parts: string[] = [];
       if (statusChanged) {
         parts.push(
-          `${formatStatusLabel(prevItem.status)} → ${formatStatusLabel(nextItem.status)}`
+          `${formatStatusLabel(prevItem.status)} -> ${formatStatusLabel(nextItem.status)}`
         );
       }
       if (remarksChanged && nextItem.remarks.trim()) {
@@ -79,7 +86,7 @@ export function computeEditChangesSummary(
         parts.push('Remarks cleared');
       }
       if (photoChanged) {
-        parts.push(nextItem.photoThumbnail ? 'Photo updated' : 'Photo removed');
+        parts.push(`Fail photos updated (${nextPhotos})`);
       }
       changes.push(`#${nextItem.order} ${nextItem.title}: ${parts.join(' · ')}`);
     }
@@ -94,10 +101,16 @@ export function computeEditChangesSummary(
     const statusChanged = prevApp.status !== nextApp.status;
     const remarksChanged =
       (prevApp.remarks || '').trim() !== (nextApp.remarks || '').trim();
-    if (statusChanged || remarksChanged) {
+    const photosChanged =
+      JSON.stringify(prevApp.photoEvidences || []) !==
+        JSON.stringify(nextApp.photoEvidences || []) ||
+      (prevApp.photoThumbnail || '') !== (nextApp.photoThumbnail || '');
+    if (statusChanged || remarksChanged || photosChanged) {
       const detail = statusChanged
-        ? `${formatStatusLabel(prevApp.status)} → ${formatStatusLabel(nextApp.status)}`
-        : `Remarks updated`;
+        ? `${formatStatusLabel(prevApp.status)} -> ${formatStatusLabel(nextApp.status)}`
+        : photosChanged
+        ? 'Equipment photos updated'
+        : 'Remarks updated';
       changes.push(`Appliance ${nextApp.name}: ${detail}`);
     }
   }
@@ -113,9 +126,18 @@ export function computeEditChangesSummary(
       (prevCont.remarks || '').trim() !== (nextCont.remarks || '').trim();
     if (statusChanged || remarksChanged) {
       const detail = statusChanged
-        ? `${formatStatusLabel(prevCont.status)} → ${formatStatusLabel(nextCont.status)}`
-        : `Remarks updated`;
+        ? `${formatStatusLabel(prevCont.status)} -> ${formatStatusLabel(nextCont.status)}`
+        : 'Remarks updated';
       changes.push(`Container ${nextCont.name}: ${detail}`);
+    }
+  }
+
+  if (nextAbsentStaff !== undefined) {
+    const prevList = prevSession.absentStaff || [];
+    if (JSON.stringify(prevList) !== JSON.stringify(nextAbsentStaff)) {
+      changes.push(
+        `Morning absent staff updated (${prevList.length} -> ${nextAbsentStaff.length})`
+      );
     }
   }
 

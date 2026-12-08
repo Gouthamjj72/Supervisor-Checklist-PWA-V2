@@ -11,6 +11,7 @@ import {
   MessageCircle,
   Trash2,
   Unlock,
+  Users,
 } from 'lucide-react';
 import { InspectionSessionRecord } from '../types/audit';
 import { formatReadableDate, formatTimestamp } from '../utils/imageCompress';
@@ -124,22 +125,38 @@ export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
       });
     }
     session.checklistItems.forEach((it) => {
-      if (it.photoThumbnail) {
+      const evList =
+        it.photoEvidences && it.photoEvidences.length > 0
+          ? it.photoEvidences
+          : it.photoThumbnail
+          ? [{ id: 'legacy', photoUrl: it.photoThumbnail, remark: '' }]
+          : [];
+      evList.forEach((ev, idx) => {
         photos.push({
-          label: `${batchName} · #${it.order} ${it.title}`,
-          src: it.photoThumbnail,
-          caption: it.remarks || 'Checklist photo evidence',
+          label: `${batchName} · #${it.order} ${it.title}${evList.length > 1 ? ` (Photo ${idx + 1})` : ''}`,
+          src: ev.photoUrl,
+          caption: ev.remark
+            ? `${ev.remark}${it.remarks ? ` · Item: ${it.remarks}` : ''}`
+            : it.remarks || 'Checklist photo evidence',
         });
-      }
+      });
     });
     session.appliances.forEach((ap) => {
-      if (ap.photoThumbnail) {
+      const evList =
+        ap.photoEvidences && ap.photoEvidences.length > 0
+          ? ap.photoEvidences
+          : ap.photoThumbnail
+          ? [{ id: 'legacy', photoUrl: ap.photoThumbnail, remark: '' }]
+          : [];
+      evList.forEach((ev, idx) => {
         photos.push({
-          label: `${batchName} · ${ap.name}`,
-          src: ap.photoThumbnail,
-          caption: ap.remarks || 'Equipment photo evidence',
+          label: `${batchName} · ${ap.name}${evList.length > 1 ? ` (Photo ${idx + 1})` : ''}`,
+          src: ev.photoUrl,
+          caption: ev.remark
+            ? `${ev.remark}${ap.remarks ? ` · Issue: ${ap.remarks}` : ''}`
+            : ap.remarks || 'Equipment photo evidence',
         });
-      }
+      });
     });
   };
   collectPhotos('Morning', morningSession);
@@ -262,6 +279,36 @@ export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
               </span>
             </div>
           </div>
+
+          {session.batchType === 'morning' && (
+            <div className="border-b border-slate-100 bg-slate-50/70 px-4 py-3 sm:px-6">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                <Users className="h-3.5 w-3.5 text-sky-700" />
+                Morning Staff Attendance
+              </div>
+              {!session.absentStaff || session.absentStaff.length === 0 ? (
+                <p className="mt-1 text-xs text-emerald-700 font-medium">
+                  All staff present (0 absent)
+                </p>
+              ) : (
+                <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {session.absentStaff.map((st, idx) => (
+                    <div
+                      key={st.id || idx}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-1.5 text-xs"
+                    >
+                      <span className="font-semibold text-slate-900 truncate">
+                        {st.absentName}
+                      </span>
+                      <span className="font-mono font-bold text-amber-900 shrink-0">
+                        {st.staffId}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {session.reopenHistory.length > 0 && (
             <div className="border-b border-amber-100 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900 sm:px-6 space-y-1">

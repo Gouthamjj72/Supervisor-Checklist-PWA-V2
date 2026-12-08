@@ -21,11 +21,13 @@ import {
   MANAGEMENT_PIN,
 } from '../data/checklists';
 import {
+  AbsentStaffEntry,
   ConfigListItem,
   EditHistoryEntry,
   InspectionSessionRecord,
   Outlet,
   OutletOpenIssues,
+  PhotoEvidence,
   ReopenRecord,
 } from '../types/audit';
 import { slugifyId } from '../utils/imageCompress';
@@ -76,6 +78,9 @@ function mapDocToSession(id: string, data: Record<string, unknown>): InspectionS
     checklistItems: Array.isArray(data.checklistItems) ? data.checklistItems : [],
     appliances: Array.isArray(data.appliances) ? data.appliances : [],
     containers: Array.isArray(data.containers) ? data.containers : [],
+    absentStaff: Array.isArray(data.absentStaff)
+      ? (data.absentStaff as AbsentStaffEntry[])
+      : [],
     selfiePhoto: String(data.selfiePhoto || ''),
     selfieCapturedAt: String(data.selfieCapturedAt || ''),
     supervisorApproved: Boolean(data.supervisorApproved),
@@ -485,25 +490,50 @@ export async function checkExistingSessionStatus(
   }
 }
 
-function cleanSessionArrays(session: InspectionSessionRecord) {
-  const cleanChecklist = session.checklistItems.map((it) => ({
-    order: it.order,
-    title: it.title,
-    category: it.category,
-    status: it.status,
-    remarks: it.remarks || '',
-    photoThumbnail: it.photoThumbnail || '',
-    carriedForwardWarning: Boolean(it.carriedForwardWarning),
-  }));
+function cleanPhotoEvidences(list?: PhotoEvidence[], legacyThumb?: string): PhotoEvidence[] {
+  const arr: PhotoEvidence[] = Array.isArray(list)
+    ? list
+        .filter((ev) => ev && typeof ev.photoUrl === 'string' && ev.photoUrl.startsWith('data:image/'))
+        .slice(0, 5)
+        .map((ev, idx) => ({
+          id: String(ev.id || `ev-${idx}`),
+          photoUrl: ev.photoUrl,
+          remark: String(ev.remark || '').slice(0, 200),
+        }))
+    : [];
+  if (arr.length === 0 && legacyThumb && legacyThumb.startsWith('data:image/')) {
+    arr.push({ id: 'legacy-1', photoUrl: legacyThumb, remark: '' });
+  }
+  return arr;
+}
 
-  const cleanAppliances = session.appliances.map((ap) => ({
-    id: ap.id,
-    name: ap.name,
-    isDefault: Boolean(ap.isDefault),
-    status: ap.status,
-    remarks: ap.remarks || '',
-    photoThumbnail: ap.photoThumbnail || '',
-  }));
+function cleanSessionArrays(session: InspectionSessionRecord) {
+  const cleanChecklist = session.checklistItems.map((it) => {
+    const evidences = cleanPhotoEvidences(it.photoEvidences, it.photoThumbnail);
+    return {
+      order: it.order,
+      title: it.title,
+      category: it.category,
+      status: it.status,
+      remarks: it.remarks || '',
+      photoThumbnail: evidences[0]?.photoUrl || it.photoThumbnail || '',
+      photoEvidences: evidences,
+      carriedForwardWarning: Boolean(it.carriedForwardWarning),
+    };
+  });
+
+  const cleanAppliances = session.appliances.map((ap) => {
+    const evidences = cleanPhotoEvidences(ap.photoEvidences, ap.photoThumbnail);
+    return {
+      id: ap.id,
+      name: ap.name,
+      isDefault: Boolean(ap.isDefault),
+      status: ap.status,
+      remarks: ap.remarks || '',
+      photoThumbnail: evidences[0]?.photoUrl || ap.photoThumbnail || '',
+      photoEvidences: evidences,
+    };
+  });
 
   const cleanContainers = session.containers.map((cn) => ({
     id: cn.id,
@@ -512,6 +542,19 @@ function cleanSessionArrays(session: InspectionSessionRecord) {
     status: cn.status,
     remarks: cn.remarks || '',
   }));
+
+  const cleanAbsentStaff = (session.absentStaff || [])
+    .filter((st) => st && st.absentName && st.absentName.trim())
+    .slice(0, 40)
+    .map((st, idx) => {
+      const rawId = String(st.staffId || '').trim().toUpperCase();
+      const formattedId = rawId.startsWith('SRLB') ? rawId : `SRLB${rawId}`;
+      return {
+        id: String(st.id || `abs-${idx + 1}`),
+        absentName: st.absentName.trim().slice(0, 80),
+        staffId: formattedId.slice(0, 32),
+      };
+    });
 
   const cleanEditHistory = (session.editHistory || []).slice(-40).map((eh) => ({
     editedAtIso: eh.editedAtIso,
@@ -522,7 +565,13 @@ function cleanSessionArrays(session: InspectionSessionRecord) {
     changesSummary: eh.changesSummary.slice(0, 40),
   }));
 
-  return { cleanChecklist, cleanAppliances, cleanContainers, cleanEditHistory };
+  return {
+    cleanChecklist,
+    cleanAppliances,
+    cleanContainers,
+    cleanAbsentStaff,
+    cleanEditHistory,
+  };
 }
 
 async function writeSessionToFirestore(
@@ -531,8 +580,13 @@ async function writeSessionToFirestore(
 ): Promise<void> {
   const path = `inspection_sessions/${session.id}`;
   const docRef = doc(db, 'inspection_sessions', session.id);
-  const { cleanChecklist, cleanAppliances, cleanContainers, cleanEditHistory } =
-    cleanSessionArrays(session);
+  const {
+    cleanChecklist,
+    cleanAppliances,
+    cleanContainers,
+    cleanAbsentStaff,
+    cleanEditHistory,
+  } = cleanSessionArrays(session);
 
   try {
     const existingSnap = await getDoc(docRef);
@@ -545,6 +599,7 @@ async function writeSessionToFirestore(
           checklistItems: cleanChecklist,
           appliances: cleanAppliances,
           containers: cleanContainers,
+          absentStaff: cleanAbsentStaff,
           summary: session.summary,
           editHistory: cleanEditHistory,
           editPin: MANAGEMENT_PIN,
@@ -556,6 +611,7 @@ async function writeSessionToFirestore(
           checklistItems: cleanChecklist,
           appliances: cleanAppliances,
           containers: cleanContainers,
+          absentStaff: cleanAbsentStaff,
           selfiePhoto: session.selfiePhoto,
           selfieCapturedAt: session.selfieCapturedAt,
           supervisorApproved: true,
@@ -572,6 +628,7 @@ async function writeSessionToFirestore(
           checklistItems: cleanChecklist,
           appliances: cleanAppliances,
           containers: cleanContainers,
+          absentStaff: cleanAbsentStaff,
           selfiePhoto: session.selfiePhoto,
           selfieCapturedAt: session.selfieCapturedAt,
           supervisorApproved: true,
@@ -598,6 +655,7 @@ async function writeSessionToFirestore(
         checklistItems: cleanChecklist,
         appliances: cleanAppliances,
         containers: cleanContainers,
+        absentStaff: cleanAbsentStaff,
         selfiePhoto: session.selfiePhoto,
         selfieCapturedAt: session.selfieCapturedAt,
         supervisorApproved: true,
@@ -614,9 +672,14 @@ async function writeSessionToFirestore(
 export async function submitInspectionSession(
   session: InspectionSessionRecord
 ): Promise<{ synced: boolean }> {
+  if (!session.selfiePhoto || !session.selfiePhoto.startsWith('data:image/')) {
+    throw new Error('Supervisor selfie image is mandatory before submitting the report.');
+  }
+
   const lockedRecord: InspectionSessionRecord = {
     ...session,
     status: 'locked',
+    absentStaff: session.absentStaff || [],
     editHistory: session.editHistory || [],
     syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
   };
@@ -652,6 +715,7 @@ export async function editSubmittedSession(params: {
   nextChecklistItems: InspectionSessionRecord['checklistItems'];
   nextAppliances: InspectionSessionRecord['appliances'];
   nextContainers: InspectionSessionRecord['containers'];
+  nextAbsentStaff?: AbsentStaffEntry[];
   nextSelfiePhoto?: string;
   nextSelfieCapturedAt?: string;
   editedByName: string;
@@ -664,6 +728,7 @@ export async function editSubmittedSession(params: {
     nextChecklistItems,
     nextAppliances,
     nextContainers,
+    nextAbsentStaff,
     nextSelfiePhoto,
     nextSelfieCapturedAt,
     editedByName,
@@ -672,13 +737,19 @@ export async function editSubmittedSession(params: {
     reason,
   } = params;
 
+  const effectiveSelfie = nextSelfiePhoto ?? previousSession.selfiePhoto;
+  if (!effectiveSelfie || !effectiveSelfie.startsWith('data:image/')) {
+    throw new Error('Supervisor selfie image is mandatory for submitted reports.');
+  }
+
   const nowIso = new Date().toISOString();
   const changesSummary = computeEditChangesSummary(
     previousSession,
     nextChecklistItems,
     nextAppliances,
     nextContainers,
-    nextSelfiePhoto
+    nextSelfiePhoto,
+    nextAbsentStaff
   );
 
   const historyEntry: EditHistoryEntry = {
@@ -697,7 +768,8 @@ export async function editSubmittedSession(params: {
     checklistItems: nextChecklistItems,
     appliances: nextAppliances,
     containers: nextContainers,
-    selfiePhoto: nextSelfiePhoto ?? previousSession.selfiePhoto,
+    absentStaff: nextAbsentStaff ?? previousSession.absentStaff ?? [],
+    selfiePhoto: effectiveSelfie,
     selfieCapturedAt: nextSelfieCapturedAt ?? previousSession.selfieCapturedAt,
     supervisorApproved: true,
     summary: computeSessionSummary(

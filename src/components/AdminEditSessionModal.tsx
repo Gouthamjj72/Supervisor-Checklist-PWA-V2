@@ -9,14 +9,18 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AbsentStaffEntry,
   ApplianceEntry,
   ChecklistItemEntry,
   ChecklistStatus,
   ContainerEntry,
   InspectionSessionRecord,
+  PhotoEvidence,
 } from '../types/audit';
 import { ContainersSubChecklistModal } from './ContainersSubChecklistModal';
 import { EquipmentSubChecklistModal } from './EquipmentSubChecklistModal';
+import { MorningAttendanceCard } from './MorningAttendanceCard';
+import { MultiPhotoEvidenceEditor } from './MultiPhotoEvidenceEditor';
 
 interface AdminEditSessionModalProps {
   session: InspectionSessionRecord | null;
@@ -26,8 +30,19 @@ interface AdminEditSessionModalProps {
     checklistItems: ChecklistItemEntry[];
     appliances: ApplianceEntry[];
     containers: ContainerEntry[];
+    absentStaff: AbsentStaffEntry[];
     reason: string;
   }) => Promise<void>;
+}
+
+function getItemEvidences(item: ChecklistItemEntry): PhotoEvidence[] {
+  if (item.photoEvidences && item.photoEvidences.length > 0) {
+    return item.photoEvidences;
+  }
+  if (item.photoThumbnail) {
+    return [{ id: 'legacy-1', photoUrl: item.photoThumbnail, remark: '' }];
+  }
+  return [];
 }
 
 export const AdminEditSessionModal: React.FC<AdminEditSessionModalProps> = ({
@@ -43,6 +58,9 @@ export const AdminEditSessionModal: React.FC<AdminEditSessionModalProps> = ({
   );
   const [containers, setContainers] = useState<ContainerEntry[]>(() =>
     session ? session.containers.map((c) => ({ ...c })) : []
+  );
+  const [absentStaff, setAbsentStaff] = useState<AbsentStaffEntry[]>(() =>
+    session ? (session.absentStaff || []).map((st) => ({ ...st })) : []
   );
   const [reason, setReason] = useState('');
   const [error, setError] = useState('');
@@ -161,6 +179,35 @@ export const AdminEditSessionModal: React.FC<AdminEditSessionModalProps> = ({
       return;
     }
 
+    if (session.batchType === 'morning') {
+      const incompleteAbsent = absentStaff.filter((st) => {
+        const hasName = st.absentName.trim().length > 0;
+        const idSuffix = st.staffId.replace(/^SRLB/i, '').trim();
+        const hasId = idSuffix.length > 0;
+        return (hasName && !hasId) || (!hasName && hasId) || (!hasName && !hasId);
+      });
+      if (incompleteAbsent.length > 0) {
+        setError(
+          'Each Absent Staff row must include both Absent Name and Staff ID (SRLB...) — or remove empty rows.'
+        );
+        return;
+      }
+    }
+
+    const normalizedAbsentStaff: AbsentStaffEntry[] =
+      session.batchType === 'morning'
+        ? absentStaff
+            .filter((st) => st.absentName.trim())
+            .map((st) => {
+              const upperId = st.staffId.trim().toUpperCase();
+              return {
+                id: st.id,
+                absentName: st.absentName.trim(),
+                staffId: upperId.startsWith('SRLB') ? upperId : `SRLB${upperId}`,
+              };
+            })
+        : [];
+
     setSaving(true);
     try {
       await onSave({
@@ -168,6 +215,7 @@ export const AdminEditSessionModal: React.FC<AdminEditSessionModalProps> = ({
         checklistItems,
         appliances,
         containers,
+        absentStaff: normalizedAbsentStaff,
         reason: reason.trim(),
       });
     } catch (err) {
@@ -250,6 +298,13 @@ export const AdminEditSessionModal: React.FC<AdminEditSessionModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3">
+          {session.batchType === 'morning' && (
+            <MorningAttendanceCard
+              entries={absentStaff}
+              onChange={setAbsentStaff}
+            />
+          )}
+
           {checklistItems.map((item) => (
             <div
               key={item.order}
@@ -316,20 +371,34 @@ export const AdminEditSessionModal: React.FC<AdminEditSessionModalProps> = ({
               </div>
 
               {(item.status === 'fail' || item.status === 'na') && (
-                <textarea
-                  rows={2}
-                  value={item.remarks}
-                  onChange={(e) =>
-                    updateItem(item.order, { remarks: e.target.value })
-                  }
-                  placeholder={
-                    item.status === 'fail'
-                      ? 'Mandatory failure remarks…'
-                      : 'Mandatory N/A reason…'
-                  }
-                  maxLength={400}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
-                />
+                <div className="space-y-2.5">
+                  <textarea
+                    rows={2}
+                    value={item.remarks}
+                    onChange={(e) =>
+                      updateItem(item.order, { remarks: e.target.value })
+                    }
+                    placeholder={
+                      item.status === 'fail'
+                        ? 'Mandatory failure remarks…'
+                        : 'Mandatory N/A reason…'
+                    }
+                    maxLength={400}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
+                  />
+                  {item.status === 'fail' && (
+                    <MultiPhotoEvidenceEditor
+                      evidences={getItemEvidences(item)}
+                      labelPrefix={`Item #${item.order}`}
+                      onChange={(nextEvidences) =>
+                        updateItem(item.order, {
+                          photoEvidences: nextEvidences,
+                          photoThumbnail: nextEvidences[0]?.photoUrl || '',
+                        })
+                      }
+                    />
+                  )}
+                </div>
               )}
             </div>
           ))}

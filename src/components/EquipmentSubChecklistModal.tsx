@@ -1,17 +1,15 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
-  Camera,
   CheckCheck,
   Edit3,
-  Image as ImageIcon,
   Plus,
   RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
-import { ApplianceEntry, ApplianceStatus } from '../types/audit';
-import { compressImageFile } from '../utils/imageCompress';
+import { ApplianceEntry, ApplianceStatus, PhotoEvidence } from '../types/audit';
+import { MultiPhotoEvidenceEditor } from './MultiPhotoEvidenceEditor';
 
 interface EquipmentSubChecklistModalProps {
   isOpen: boolean;
@@ -24,6 +22,16 @@ interface EquipmentSubChecklistModalProps {
 }
 
 type FilterTab = 'all' | 'unchecked' | 'issues';
+
+function getAppEvidences(app: ApplianceEntry): PhotoEvidence[] {
+  if (app.photoEvidences && app.photoEvidences.length > 0) {
+    return app.photoEvidences;
+  }
+  if (app.photoThumbnail) {
+    return [{ id: 'legacy-1', photoUrl: app.photoThumbnail, remark: '' }];
+  }
+  return [];
+}
 
 export const EquipmentSubChecklistModal: React.FC<
   EquipmentSubChecklistModalProps
@@ -39,7 +47,6 @@ export const EquipmentSubChecklistModal: React.FC<
   const [filter, setFilter] = useState<FilterTab>('all');
   const [editMode, setEditMode] = useState(false);
   const [newName, setNewName] = useState('');
-  const [uploadingId, setUploadingId] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -65,36 +72,18 @@ export const EquipmentSubChecklistModal: React.FC<
   const handleMarkAll = (status: ApplianceStatus) => {
     if (readOnly) return;
     onChangeAppliances(
-      appliances.map((a) => ({
-        ...a,
-        status,
-        remarks:
-          status === 'working' || status === 'not_available' || status === 'pending'
-            ? ''
-            : a.remarks,
-        photoThumbnail:
-          status === 'working' || status === 'not_available' || status === 'pending'
-            ? ''
-            : a.photoThumbnail,
-      }))
+      appliances.map((a) => {
+        const clearIssues =
+          status === 'working' || status === 'not_available' || status === 'pending';
+        return {
+          ...a,
+          status,
+          remarks: clearIssues ? '' : a.remarks,
+          photoThumbnail: clearIssues ? '' : a.photoThumbnail,
+          photoEvidences: clearIssues ? [] : a.photoEvidences,
+        };
+      })
     );
-  };
-
-  const handlePhotoUpload = async (id: string, file?: File) => {
-    if (!file || readOnly) return;
-    setUploadingId(id);
-    try {
-      const compressed = await compressImageFile(file, {
-        maxWidth: 420,
-        quality: 0.58,
-        maxBytes: 35000,
-      });
-      updateAppliance(id, { photoThumbnail: compressed });
-    } catch (err) {
-      console.error('Image compression failed:', err);
-    } finally {
-      setUploadingId(null);
-    }
   };
 
   const handleAddSubmit = (e: React.FormEvent) => {
@@ -330,62 +319,17 @@ export const EquipmentSubChecklistModal: React.FC<
                         className="w-full rounded-lg border border-red-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-red-500 focus:outline-none"
                       />
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        {!readOnly && (
-                          <>
-                            <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                              <Camera className="h-3.5 w-3.5" />
-                              Camera
-                              <input
-                                type="file"
-                                accept="image/*"
-                                capture="environment"
-                                className="hidden"
-                                onChange={(e) =>
-                                  handlePhotoUpload(app.id, e.target.files?.[0])
-                                }
-                              />
-                            </label>
-                            <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                              <ImageIcon className="h-3.5 w-3.5" />
-                              Gallery
-                              <input
-                                type="file"
-                                accept="image/*"
-                                className="hidden"
-                                onChange={(e) =>
-                                  handlePhotoUpload(app.id, e.target.files?.[0])
-                                }
-                              />
-                            </label>
-                          </>
-                        )}
-                        {uploadingId === app.id && (
-                          <span className="text-xs text-slate-500">
-                            Compressing…
-                          </span>
-                        )}
-                        {app.photoThumbnail && (
-                          <div className="flex items-center gap-2">
-                            <img
-                              src={app.photoThumbnail}
-                              alt={`${app.name} evidence`}
-                              className="h-11 w-11 rounded-lg object-cover border border-slate-200"
-                            />
-                            {!readOnly && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateAppliance(app.id, { photoThumbnail: '' })
-                                }
-                                className="text-xs font-medium text-red-600 hover:underline"
-                              >
-                                Remove
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
+                      <MultiPhotoEvidenceEditor
+                        evidences={getAppEvidences(app)}
+                        readOnly={readOnly}
+                        labelPrefix={app.name}
+                        onChange={(nextEvidences) =>
+                          updateAppliance(app.id, {
+                            photoEvidences: nextEvidences,
+                            photoThumbnail: nextEvidences[0]?.photoUrl || '',
+                          })
+                        }
+                      />
                     </div>
                   )}
                 </div>

@@ -38,6 +38,18 @@ export interface ChecklistItemTemplate {
   hasSelfieVerification?: boolean;
 }
 
+export interface PhotoEvidence {
+  id: string;
+  photoUrl: string;
+  remark: string;
+}
+
+export interface AbsentStaffEntry {
+  id: string;
+  absentName: string;
+  staffId: string;
+}
+
 export interface ChecklistItemEntry {
   order: number;
   title: string;
@@ -45,6 +57,7 @@ export interface ChecklistItemEntry {
   status: ChecklistStatus;
   remarks: string;
   photoThumbnail?: string;
+  photoEvidences?: PhotoEvidence[];
   carriedForwardWarning?: boolean;
   carriedForwardNote?: string;
 }
@@ -56,6 +69,7 @@ export interface ApplianceEntry {
   status: ApplianceStatus;
   remarks: string;
   photoThumbnail?: string;
+  photoEvidences?: PhotoEvidence[];
   carriedForwardWarning?: boolean;
   carriedForwardNote?: string;
 }
@@ -112,6 +126,7 @@ export interface InspectionSessionRecord {
   checklistItems: ChecklistItemEntry[];
   appliances: ApplianceEntry[];
   containers: ContainerEntry[];
+  absentStaff?: AbsentStaffEntry[];
   selfiePhoto: string;
   selfieCapturedAt: string;
   supervisorApproved: boolean;
@@ -133,6 +148,7 @@ export interface InspectionDraft {
   checklistItems: ChecklistItemEntry[];
   appliances: ApplianceEntry[];
   containers: ContainerEntry[];
+  absentStaff?: AbsentStaffEntry[];
   selfiePhoto: string;
   selfieCapturedAt: string;
   supervisorApproved: boolean;

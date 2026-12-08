@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Clock,
   Edit3,
+  FileText,
   Lock,
   LogOut,
   Plus,
@@ -40,6 +41,7 @@ import {
   getTodayDateString,
   shiftDateString,
 } from '../utils/imageCompress';
+import { exportAllShopsSummaryPdf } from '../utils/reportExports';
 import { AdminEditSessionModal } from './AdminEditSessionModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ShopAuditReportView } from './ShopAuditReportView';
@@ -301,6 +303,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     checklistItems,
     appliances,
     containers,
+    absentStaff,
     reason,
   }) => {
     const res = await editSubmittedSession({
@@ -308,6 +311,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       nextChecklistItems: checklistItems,
       nextAppliances: appliances,
       nextContainers: containers,
+      nextAbsentStaff: absentStaff,
       editedByName: adminSession?.managerName || 'Management',
       editedByEmail: adminSession?.email || '',
       editedByRole: 'admin',
@@ -620,6 +624,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               className="min-h-[44px] rounded-xl border border-slate-200 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Today
+            </button>
+            <button
+              type="button"
+              disabled={sessionsForDate.length === 0}
+              onClick={() =>
+                exportAllShopsSummaryPdf(selectedDate, outlets, sessionsForDate)
+              }
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-red-600 px-4 text-xs font-semibold text-white shadow-sm hover:bg-red-700 disabled:opacity-40 transition-colors"
+            >
+              <FileText className="h-4 w-4" />
+              All Shops PDF
             </button>
           </div>
 
