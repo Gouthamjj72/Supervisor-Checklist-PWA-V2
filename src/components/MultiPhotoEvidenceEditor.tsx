@@ -8,6 +8,11 @@ interface MultiPhotoEvidenceEditorProps {
   readOnly?: boolean;
   maxPhotos?: number;
   labelPrefix?: string;
+  compressionOptions?: {
+    maxWidth?: number;
+    quality?: number;
+    maxBytes?: number;
+  };
   onChange: (nextEvidences: PhotoEvidence[]) => void;
 }
 
@@ -16,6 +21,7 @@ export const MultiPhotoEvidenceEditor: React.FC<MultiPhotoEvidenceEditorProps> =
   readOnly = false,
   maxPhotos = 5,
   labelPrefix = 'Photo',
+  compressionOptions,
   onChange,
 }) => {
   const [compressing, setCompressing] = useState(false);
@@ -38,9 +44,9 @@ export const MultiPhotoEvidenceEditor: React.FC<MultiPhotoEvidenceEditorProps> =
       const added: PhotoEvidence[] = [];
       for (let i = 0; i < files.length; i++) {
         const compressed = await compressImageFile(files[i], {
-          maxWidth: 360,
-          quality: 0.55,
-          maxBytes: 22000,
+          maxWidth: compressionOptions?.maxWidth ?? 360,
+          quality: compressionOptions?.quality ?? 0.55,
+          maxBytes: compressionOptions?.maxBytes ?? 22000,
         });
         added.push({
           id: `ph-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${i}`,

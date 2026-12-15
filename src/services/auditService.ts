@@ -35,14 +35,24 @@ import {
   computeEditChangesSummary,
   computeSessionSummary,
 } from '../utils/sessionDiff';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  isQuotaExceededError,
+  isTransientOfflineError,
+  OperationType,
+  reportQuotaExceeded,
+} from './firebase';
 import {
   deleteDraft,
   deleteLocalSession,
+  getAppState,
   getCachedConfig,
   getCachedOpenIssues,
   getCachedOutlets,
   getLocalSession,
+  getLocalSessionsByDate,
   getQueuedSyncItems,
   getScopedSupervisorSessions,
   queueSessionForSync,
@@ -51,7 +61,35 @@ import {
   saveCachedOpenIssues,
   saveCachedOutlets,
   saveLocalSession,
+  setAppState,
 } from './offlineDb';
+
+const CACHE_TTL_MS = 15 * 60 * 1000;
+
+async function isCacheFresh(key: string): Promise<boolean> {
+  try {
+    const raw = await getAppState(key);
+    if (!raw) return false;
+    const ts = Number(raw);
+    return Number.isFinite(ts) && Date.now() - ts < CACHE_TTL_MS;
+  } catch {
+    return false;
+  }
+}
+
+async function markCacheFresh(key: string): Promise<void> {
+  try {
+    await setAppState(key, String(Date.now()));
+  } catch {
+    // ignore cache timestamp errors
+  }
+}
+
+function getCutoffDateString(daysAgo: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  return d.toISOString().slice(0, 10);
+}
 
 function tsToIso(val: unknown, fallback: string): string {
   if (val instanceof Timestamp) {
@@ -134,16 +172,21 @@ function mergeOutlets(remoteOutlets: Outlet[]): Outlet[] {
 }
 
 export function subscribeOutlets(onUpdate: (outlets: Outlet[]) => void): () => void {
-  // Load cached first for instant offline rendering
-  getCachedOutlets().then((cached) => {
-    onUpdate(mergeOutlets(cached));
-  });
+  let active = true;
 
-  const path = 'outlets';
-  const q = query(collection(db, path), where('number', '>=', 1), limit(50));
-  return onSnapshot(
-    q,
-    (snap) => {
+  getCachedOutlets().then(async (cached) => {
+    if (!active) return;
+    onUpdate(mergeOutlets(cached));
+
+    if (!navigator.onLine) return;
+    if (cached.length > 0 && (await isCacheFresh('outlets_fetched_at'))) {
+      return;
+    }
+
+    try {
+      const q = query(collection(db, 'outlets'), where('number', '>=', 1), limit(50));
+      const snap = await getDocs(q);
+      if (!active) return;
       const remote: Outlet[] = snap.docs.map((d) => {
         const data = d.data();
         return {
@@ -157,13 +200,21 @@ export function subscribeOutlets(onUpdate: (outlets: Outlet[]) => void): () => v
         };
       });
       const merged = mergeOutlets(remote);
-      saveCachedOutlets(merged);
+      await saveCachedOutlets(merged);
+      await markCacheFresh('outlets_fetched_at');
       onUpdate(merged);
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+      } else if (!isTransientOfflineError(error)) {
+        console.warn('Could not refresh outlets from cloud; using cached outlets:', error);
+      }
     }
-  );
+  });
+
+  return () => {
+    active = false;
+  };
 }
 
 export async function addCustomOutlet(
@@ -193,6 +244,7 @@ export async function addCustomOutlet(
 
   // Cache locally immediately
   await saveCachedOutlets([...existingOutlets, outlet]);
+  await markCacheFresh('outlets_fetched_at');
 
   if (navigator.onLine) {
     const path = `outlets/${id}`;
@@ -211,6 +263,11 @@ export async function addCustomOutlet(
       }
       await setDoc(doc(db, 'outlets', id), payload);
     } catch (error) {
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+        return outlet;
+      }
+      if (isTransientOfflineError(error)) return outlet;
       handleFirestoreError(error, OperationType.CREATE, path);
     }
   }
@@ -222,34 +279,47 @@ export function subscribeChecklistConfig(
   configId: 'appliances' | 'containers',
   onUpdate: (items: ConfigListItem[]) => void
 ): () => void {
+  let active = true;
   const defaults =
     configId === 'appliances' ? DEFAULT_APPLIANCES : DEFAULT_CONTAINERS;
 
-  getCachedConfig(configId).then((cached) => {
+  getCachedConfig(configId).then(async (cached) => {
+    if (!active) return;
     onUpdate(cached && cached.length > 0 ? cached : defaults);
-  });
 
-  const path = `checklist_configs/${configId}`;
-  return onSnapshot(
-    doc(db, 'checklist_configs', configId),
-    (snap) => {
+    if (!navigator.onLine) return;
+    if (cached && cached.length > 0 && (await isCacheFresh(`config_${configId}_at`))) {
+      return;
+    }
+
+    try {
+      const snap = await getDoc(doc(db, 'checklist_configs', configId));
+      if (!active) return;
       if (snap.exists()) {
         const data = snap.data();
         const items = Array.isArray(data.items)
           ? (data.items as ConfigListItem[])
           : defaults;
         if (items.length > 0) {
-          saveCachedConfig(configId, items);
+          await saveCachedConfig(configId, items);
+          await markCacheFresh(`config_${configId}_at`);
           onUpdate(items);
           return;
         }
       }
-      onUpdate(defaults);
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.GET, path);
+      await markCacheFresh(`config_${configId}_at`);
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+      } else if (!isTransientOfflineError(error)) {
+        console.warn(`Could not refresh ${configId} config; using cached list:`, error);
+      }
     }
-  );
+  });
+
+  return () => {
+    active = false;
+  };
 }
 
 export async function saveChecklistConfig(
@@ -259,6 +329,7 @@ export async function saveChecklistConfig(
   useManagementPin: boolean
 ): Promise<void> {
   await saveCachedConfig(configId, items);
+  await markCacheFresh(`config_${configId}_at`);
   if (!navigator.onLine) return;
 
   const path = `checklist_configs/${configId}`;
@@ -278,6 +349,11 @@ export async function saveChecklistConfig(
     }
     await setDoc(doc(db, 'checklist_configs', configId), payload);
   } catch (error) {
+    if (isQuotaExceededError(error)) {
+      reportQuotaExceeded(true);
+      return;
+    }
+    if (isTransientOfflineError(error)) return;
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -286,16 +362,18 @@ export function subscribeOpenIssues(
   outletId: string,
   onUpdate: (issues: OutletOpenIssues | null) => void
 ): () => void {
-  getCachedOpenIssues(outletId).then((cached) => {
-    if (cached) onUpdate(cached);
-  });
+  let active = true;
 
-  const path = `outlet_open_issues/${outletId}`;
-  return onSnapshot(
-    doc(db, 'outlet_open_issues', outletId),
-    (snap) => {
+  getCachedOpenIssues(outletId).then(async (cached) => {
+    if (!active) return;
+    if (cached) onUpdate(cached);
+
+    if (!navigator.onLine) return;
+    try {
+      const snap = await getDoc(doc(db, 'outlet_open_issues', outletId));
+      if (!active) return;
       if (!snap.exists()) {
-        onUpdate(null);
+        if (!cached) onUpdate(null);
         return;
       }
       const data = snap.data();
@@ -312,13 +390,20 @@ export function subscribeOpenIssues(
           ? data.openContainers
           : [],
       };
-      saveCachedOpenIssues(parsed);
+      await saveCachedOpenIssues(parsed);
       onUpdate(parsed);
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.GET, path);
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+      } else if (!isTransientOfflineError(error)) {
+        console.warn('Could not fetch outlet open issues; using cached reminders:', error);
+      }
     }
-  );
+  });
+
+  return () => {
+    active = false;
+  };
 }
 
 function applySessionToIssueMaps(
@@ -394,7 +479,6 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
   await saveCachedOpenIssues(nextIssues);
 
   if (navigator.onLine && auth.currentUser) {
-    const path = `outlet_open_issues/${session.outletId}`;
     try {
       await setDoc(doc(db, 'outlet_open_issues', session.outletId), {
         outletId: nextIssues.outletId,
@@ -404,7 +488,11 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
         openContainers: nextIssues.openContainers,
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+      } else if (!isTransientOfflineError(error)) {
+        console.warn('Could not sync outlet open issues to Firestore:', error);
+      }
     }
   }
 }
@@ -417,23 +505,26 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
   let outletSessions: InspectionSessionRecord[] = [];
   if (navigator.onLine && auth.currentUser) {
     try {
+      const recentCutoff = getCutoffDateString(14);
       const snap = await getDocs(
         query(
           collection(db, 'inspection_sessions'),
-          where('inspectionDate', '>=', '2000-01-01'),
-          limit(100)
+          where('outletId', '==', outletId),
+          limit(40)
         )
       );
       outletSessions = snap.docs
         .map((d) => mapDocToSession(d.id, d.data()))
-        .filter((s) => s.outletId === outletId)
+        .filter((s) => s.inspectionDate >= recentCutoff)
         .sort(
           (a, b) =>
             a.inspectionDate.localeCompare(b.inspectionDate) ||
-            a.batchType.localeCompare(b.batchType)
+            (a.batchType === 'morning' ? 0 : 1) - (b.batchType === 'morning' ? 0 : 1)
         );
-    } catch {
-      // Fallback safely if offline or query skipped
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+      }
     }
   }
 
@@ -452,7 +543,6 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
   await saveCachedOpenIssues(nextIssues);
 
   if (navigator.onLine && auth.currentUser) {
-    const path = `outlet_open_issues/${outletId}`;
     try {
       await setDoc(doc(db, 'outlet_open_issues', outletId), {
         outletId: nextIssues.outletId,
@@ -462,7 +552,11 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
         openContainers: nextIssues.openContainers,
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+      } else if (!isTransientOfflineError(error)) {
+        console.warn('Could not update recomputed open issues:', error);
+      }
     }
   }
 }
@@ -475,18 +569,20 @@ export async function checkExistingSessionStatus(
     return local.status;
   }
   if (!navigator.onLine) return 'none';
-  const path = `inspection_sessions/${sessionId}`;
   try {
     const snap = await getDoc(doc(db, 'inspection_sessions', sessionId));
     if (!snap.exists()) return 'none';
     const data = snap.data();
     return data.status === 'reopened' ? 'reopened' : 'locked';
   } catch (error) {
-    const msg = error instanceof Error ? error.message.toLowerCase() : '';
-    if (msg.includes('offline') || msg.includes('unavailable')) {
+    if (isQuotaExceededError(error)) {
+      reportQuotaExceeded(true);
       return 'none';
     }
-    handleFirestoreError(error, OperationType.GET, path);
+    if (isTransientOfflineError(error)) {
+      return 'none';
+    }
+    return 'none';
   }
 }
 
@@ -884,11 +980,10 @@ export function subscribeSupervisorOutletSessions(
     emitMerged();
   });
 
-  const path = 'inspection_sessions';
   const q = query(
-    collection(db, path),
+    collection(db, 'inspection_sessions'),
     where('supervisorUid', '==', supervisorUid),
-    limit(60)
+    limit(14)
   );
 
   return onSnapshot(
@@ -903,7 +998,17 @@ export function subscribeSupervisorOutletSessions(
       emitMerged();
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+        emitMerged();
+        return;
+      }
+      if (isTransientOfflineError(error)) {
+        emitMerged();
+        return;
+      }
+      console.warn('Supervisor session listener fell back to local cache:', error);
+      emitMerged();
     }
   );
 }
@@ -912,9 +1017,16 @@ export function subscribeAdminSessionsByDate(
   inspectionDate: string,
   onUpdate: (sessions: InspectionSessionRecord[]) => void
 ): () => void {
-  const path = 'inspection_sessions';
+  let hasRemoteSnapshot = false;
+
+  getLocalSessionsByDate(inspectionDate).then((cached) => {
+    if (!hasRemoteSnapshot && cached.length > 0) {
+      onUpdate(cached);
+    }
+  });
+
   const q = query(
-    collection(db, path),
+    collection(db, 'inspection_sessions'),
     where('inspectionDate', '==', inspectionDate),
     limit(100)
   );
@@ -922,11 +1034,25 @@ export function subscribeAdminSessionsByDate(
   return onSnapshot(
     q,
     (snap) => {
+      hasRemoteSnapshot = true;
       const list = snap.docs.map((d) => mapDocToSession(d.id, d.data()));
+      for (const s of list) {
+        saveLocalSession(s);
+      }
       onUpdate(list);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      if (isQuotaExceededError(error)) {
+        reportQuotaExceeded(true);
+        getLocalSessionsByDate(inspectionDate).then(onUpdate);
+        return;
+      }
+      if (isTransientOfflineError(error)) {
+        getLocalSessionsByDate(inspectionDate).then(onUpdate);
+        return;
+      }
+      console.warn('Admin sessions listener fell back to local cache:', error);
+      getLocalSessionsByDate(inspectionDate).then(onUpdate);
     }
   );
 }

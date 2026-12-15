@@ -7,8 +7,10 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ClipboardList,
   Clock,
   Edit3,
+  Factory,
   FileText,
   Lock,
   LogOut,
@@ -16,11 +18,14 @@ import {
   Store,
   Trash2,
   Unlock,
+  UserPlus,
   WifiOff,
+  Wrench,
   X,
 } from 'lucide-react';
 import { MANAGEMENT_PIN } from '../data/checklists';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import { loadAllWorkAssignments } from '../services/assignmentService';
 import {
   addCustomOutlet,
   deleteSubmittedSession,
@@ -34,6 +39,8 @@ import {
   AdminSession,
   InspectionSessionRecord,
   Outlet,
+  WorkAssignment,
+  WorkAssignmentDraftPrefill,
 } from '../types/audit';
 import {
   formatReadableDate,
@@ -43,13 +50,23 @@ import {
 } from '../utils/imageCompress';
 import { exportAllShopsSummaryPdf } from '../utils/reportExports';
 import { AdminEditSessionModal } from './AdminEditSessionModal';
+import { AdminFactoryTrackerView } from './AdminFactoryTrackerView';
+import { AdminManagerTrackerView } from './AdminManagerTrackerView';
+import { AssignWorkModal } from './AssignWorkModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ShopAuditReportView } from './ShopAuditReportView';
+import { WorkAssignmentsPanel } from './WorkAssignmentsPanel';
 
 interface AdminPortalProps {
   outlets: Outlet[];
   onBackToRoles: () => void;
 }
+
+type AdminWorkspaceTab =
+  | 'outlet_tracker'
+  | 'factory_tracker'
+  | 'manager_tracker'
+  | 'assignments';
 
 export const AdminPortal: React.FC<AdminPortalProps> = ({
   outlets,
@@ -69,6 +86,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [managerNameInput, setManagerNameInput] = useState('');
   const [pinInput, setPinInput] = useState('');
   const [loginError, setLoginError] = useState('');
+
+  // Admin workspace mode (Tracker + all 3 User Apps accessible inside Management Portal)
+  const [adminWorkspace, setAdminWorkspace] =
+    useState<AdminWorkspaceTab>('outlet_tracker');
 
   // Dashboard filters & All-Shops Main Appearance Deck
   const [selectedDate, setSelectedDate] = useState<string>(getTodayDateString);
@@ -104,6 +125,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [deleting, setDeleting] = useState(false);
   const [actionBanner, setActionBanner] = useState('');
 
+  // Cross-Portal Work Assignments state
+  const [assignments, setAssignments] = useState<WorkAssignment[]>([]);
+  const [loadingAssignments, setLoadingAssignments] = useState(false);
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
+  const [assignPrefill, setAssignPrefill] =
+    useState<WorkAssignmentDraftPrefill | null>(null);
+
   // Keep Google Auth state synced
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
@@ -137,6 +165,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     });
     return () => unsub();
   }, [adminSession, selectedDate]);
+
+  const refreshAssignments = async () => {
+    if (!adminSession) return;
+    setLoadingAssignments(true);
+    try {
+      const list = await loadAllWorkAssignments();
+      setAssignments(list);
+    } finally {
+      setLoadingAssignments(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!adminSession) return;
+    refreshAssignments();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adminSession]);
+
+  const openAssignWorkModal = (prefill: WorkAssignmentDraftPrefill | null) => {
+    setAssignPrefill(prefill);
+    setAssignModalOpen(true);
+  };
 
   const outletSessionsMap = useMemo(() => {
     const map = new Map<
@@ -590,8 +640,98 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       </header>
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-8 space-y-6">
-        {/* Date Filter Bar & KPI Strip */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+        {/* Management Tracking & Work Assignment Workspace Switcher */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-2 flex flex-wrap gap-2 shadow-xs">
+          <button
+            type="button"
+            onClick={() => setAdminWorkspace('outlet_tracker')}
+            className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors ${
+              adminWorkspace === 'outlet_tracker'
+                ? 'bg-red-600 text-white'
+                : 'text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <Store className="h-4 w-4" />
+            1. Outlets Tracker
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAdminWorkspace('factory_tracker')}
+            className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors ${
+              adminWorkspace === 'factory_tracker'
+                ? 'bg-amber-700 text-white'
+                : 'text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <Factory className="h-4 w-4" />
+            2. Factory Audit Tracker
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAdminWorkspace('manager_tracker')}
+            className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors ${
+              adminWorkspace === 'manager_tracker'
+                ? 'bg-emerald-700 text-white'
+                : 'text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <Wrench className="h-4 w-4" />
+            3. Managers & Complaints Tracker
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAdminWorkspace('assignments')}
+            className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors ${
+              adminWorkspace === 'assignments'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <ClipboardList className="h-4 w-4" />
+            Work Assignments ({assignments.filter((a) => a.status !== 'completed').length} Open)
+          </button>
+        </section>
+
+        {adminWorkspace === 'factory_tracker' && (
+          <AdminFactoryTrackerView
+            assignments={assignments}
+            onAssignWork={openAssignWorkModal}
+          />
+        )}
+
+        {adminWorkspace === 'manager_tracker' && (
+          <AdminManagerTrackerView
+            outlets={outlets}
+            assignments={assignments}
+            onAssignWork={openAssignWorkModal}
+          />
+        )}
+
+        {adminWorkspace === 'assignments' && (
+          <WorkAssignmentsPanel
+            assignments={assignments}
+            adminActorName={adminSession.managerName}
+            loading={loadingAssignments}
+            onRefresh={refreshAssignments}
+            onOpenAssignModal={openAssignWorkModal}
+            onAssignmentUpdated={(updated) =>
+              setAssignments((prev) =>
+                prev.map((a) => (a.id === updated.id ? updated : a))
+              )
+            }
+            onAssignmentDeleted={(id) =>
+              setAssignments((prev) => prev.filter((a) => a.id !== id))
+            }
+          />
+        )}
+
+        {adminWorkspace === 'outlet_tracker' && (
+          <>
+            {/* Date Filter Bar & KPI Strip */}
+            <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
@@ -824,9 +964,48 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </div>
         </section>
 
-        {/* Selected Outlet Full Audit Report */}
+        {/* Selected Outlet Quick Action & Full Audit Report */}
         {selectedOutlet && (
-          <div ref={reportPanelRef} className="scroll-mt-20">
+          <div ref={reportPanelRef} className="scroll-mt-20 space-y-4">
+            <div className="rounded-2xl border border-red-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900">
+                  {selectedOutlet.name} · Quick Management Action
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Delegate corrective actions or operational tasks directly to this shop&apos;s supervisor or department.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const selectedShopFlags =
+                    (selectedShopSessions.morning?.summary?.failCount || 0) +
+                    (selectedShopSessions.morning?.summary?.equipmentIssuesCount || 0) +
+                    (selectedShopSessions.morning?.summary?.containerFailsCount || 0) +
+                    (selectedShopSessions.evening?.summary?.failCount || 0) +
+                    (selectedShopSessions.evening?.summary?.equipmentIssuesCount || 0) +
+                    (selectedShopSessions.evening?.summary?.containerFailsCount || 0);
+                  openAssignWorkModal({
+                    targetPortal: 'outlet',
+                    targetScopeId: selectedOutlet.id,
+                    targetScopeName: selectedOutlet.name,
+                    assignedToDepartment: 'Field Supervisor',
+                    title:
+                      selectedShopFlags > 0
+                        ? `Action on ${selectedOutlet.shortName} (${selectedDate})`
+                        : `Follow-up task at ${selectedOutlet.shortName}`,
+                    sourceContext: `Outlets Tracker · ${selectedOutlet.name} (${selectedDate})`,
+                    priority: selectedShopFlags > 0 ? 'high' : 'normal',
+                  });
+                }}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-red-600 px-4 text-xs font-semibold text-white hover:bg-red-700"
+              >
+                <UserPlus className="h-4 w-4" />
+                Assign Work for {selectedOutlet.shortName}
+              </button>
+            </div>
+
             <ShopAuditReportView
               outletName={selectedOutlet.name}
               inspectionDate={selectedDate}
@@ -847,7 +1026,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             />
           </div>
         )}
+          </>
+        )}
       </main>
+
+      {/* Cross-Portal Assign Work Modal */}
+      {assignModalOpen && (
+        <AssignWorkModal
+          outlets={outlets}
+          prefill={assignPrefill}
+          assignedByName={adminSession.managerName}
+          onClose={() => setAssignModalOpen(false)}
+          onCreated={(created) => {
+            setAssignments((prev) => [created, ...prev]);
+            setAssignModalOpen(false);
+            setActionBanner(
+              `Assigned "${created.title}" to ${created.assignedToName} (${created.assignedToDepartment}) on ${created.targetScopeName}.`
+            );
+          }}
+        />
+      )}
 
       {/* Management Edit Modal */}
       {editTarget && (

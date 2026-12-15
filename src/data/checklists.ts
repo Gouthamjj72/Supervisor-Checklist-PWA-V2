@@ -5,6 +5,7 @@ import {
 } from '../types/audit';
 
 export const MANAGEMENT_PIN = '3560';
+export const PORTAL_LOGIN_CODE = '356356';
 
 export const DEFAULT_OUTLETS: Outlet[] = [
   { id: 'outlet-1', number: 1, name: 'Outlet 1 – Shivajinagar', shortName: 'Shivajinagar', isDefault: true, createdBy: 'System' },

@@ -59,6 +59,7 @@ import {
   getTodayDateString,
   slugifyId,
 } from '../utils/imageCompress';
+import { AssignedTasksBanner } from './AssignedTasksBanner';
 import { ContainersSubChecklistModal } from './ContainersSubChecklistModal';
 import { EquipmentSubChecklistModal } from './EquipmentSubChecklistModal';
 import { GuideTourModal } from './GuideTourModal';
@@ -72,6 +73,7 @@ interface UserPortalProps {
   supervisor: SupervisorUser;
   lockedOutlet: Outlet;
   onSignedOut: () => void;
+  embeddedInAdmin?: boolean;
 }
 
 type UserTab = 'checklist' | 'reports';
@@ -80,6 +82,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   supervisor,
   lockedOutlet,
   onSignedOut,
+  embeddedInAdmin = false,
 }) => {
   const isOnline = useOnlineStatus();
   const [activeTab, setActiveTab] = useState<UserTab>('checklist');
@@ -850,10 +853,16 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col">
+    <div className={embeddedInAdmin ? 'flex flex-col' : 'min-h-screen bg-slate-50 flex flex-col'}>
       {/* Compact Sticky Header — Arctic Blue & White (Strict Outlet Lock: NO Change Shop button) */}
-      <header className="sticky top-0 z-30 border-b border-sky-100 bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3 sm:px-8">
+      <header
+        className={
+          embeddedInAdmin
+            ? 'rounded-2xl border border-sky-200 bg-white mb-4 shadow-sm'
+            : 'sticky top-0 z-30 border-b border-sky-100 bg-white/95 backdrop-blur-md'
+        }
+      >
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3 min-w-0">
             <img
               src="/assets/aistudio/Supervisors_Outlet_Checklist_Badge_5c7b2927.png"
@@ -877,7 +886,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                 Offline
               </span>
             )}
-            <PWAInstallButton variant="blue" />
+            {!embeddedInAdmin && <PWAInstallButton variant="blue" />}
             <button
               type="button"
               onClick={() => setGuideOpen(true)}
@@ -886,19 +895,21 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               <BookOpen className="h-3.5 w-3.5" />
               Guide
             </button>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Sign Out</span>
-            </button>
+            {!embeddedInAdmin && (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Sign Out</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-5 pb-28 sm:px-8 space-y-5">
+      <main className={embeddedInAdmin ? 'w-full space-y-5' : 'mx-auto w-full max-w-5xl flex-1 px-4 py-5 pb-28 sm:px-8 space-y-5'}>
         {/* Segmented Navigation Tabs */}
         <div className="flex items-center gap-1.5 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs">
           <button
@@ -926,6 +937,14 @@ export const UserPortal: React.FC<UserPortalProps> = ({
             My Outlet Reports ({mySessions.length})
           </button>
         </div>
+
+        {/* Management Assigned Work Tasks for this Outlet */}
+        <AssignedTasksBanner
+          portal="outlet"
+          scopeId={lockedOutlet.id}
+          actorName={supervisor.name}
+          accent="sky"
+        />
 
         {activeTab === 'checklist' ? (
           <>

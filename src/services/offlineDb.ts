@@ -1,10 +1,17 @@
 import { DBSchema, IDBPDatabase, openDB } from 'idb';
 import {
   ConfigListItem,
+  FactoryChecklistItemEntry,
+  FactoryDepartmentId,
+  FactoryDepartmentSubmission,
+  FactoryFinalAuditRecord,
   InspectionDraft,
   InspectionSessionRecord,
+  ManagerWorkResolution,
   Outlet,
   OutletOpenIssues,
+  ShopComplaintRecord,
+  WorkAssignment,
 } from '../types/audit';
 
 interface SyncQueueItem {
@@ -22,6 +29,14 @@ interface ChecklistConfigCache {
 interface AppStateEntry {
   key: string;
   value: string;
+}
+
+export interface FactoryDepartmentDraft {
+  id: string; // `${auditDate}__${departmentId}`
+  auditDate: string;
+  departmentId: FactoryDepartmentId;
+  items: FactoryChecklistItemEntry[];
+  lastEditedIso: string;
 }
 
 interface SRLBDatabase extends DBSchema {
@@ -57,10 +72,46 @@ interface SRLBDatabase extends DBSchema {
     key: string;
     value: AppStateEntry;
   };
+  factory_drafts: {
+    key: string;
+    value: FactoryDepartmentDraft;
+  };
+  factory_submissions: {
+    key: string;
+    value: FactoryDepartmentSubmission;
+    indexes: {
+      'by-date': string;
+    };
+  };
+  factory_audits: {
+    key: string;
+    value: FactoryFinalAuditRecord;
+  };
+  manager_resolutions: {
+    key: string;
+    value: ManagerWorkResolution;
+    indexes: {
+      'by-outlet': string;
+    };
+  };
+  shop_complaints: {
+    key: string;
+    value: ShopComplaintRecord;
+    indexes: {
+      'by-outlet': string;
+    };
+  };
+  work_assignments: {
+    key: string;
+    value: WorkAssignment;
+    indexes: {
+      'by-portal': string;
+    };
+  };
 }
 
 const DB_NAME = 'srlb-outlet-checklist-db';
-const DB_VERSION = 1;
+const DB_VERSION = 3;
 
 let dbPromise: Promise<IDBPDatabase<SRLBDatabase>> | null = null;
 
@@ -90,6 +141,28 @@ function getDb(): Promise<IDBPDatabase<SRLBDatabase>> {
         }
         if (!db.objectStoreNames.contains('app_state')) {
           db.createObjectStore('app_state', { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains('factory_drafts')) {
+          db.createObjectStore('factory_drafts', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('factory_submissions')) {
+          const facStore = db.createObjectStore('factory_submissions', { keyPath: 'id' });
+          facStore.createIndex('by-date', 'auditDate');
+        }
+        if (!db.objectStoreNames.contains('factory_audits')) {
+          db.createObjectStore('factory_audits', { keyPath: 'auditDate' });
+        }
+        if (!db.objectStoreNames.contains('manager_resolutions')) {
+          const mrStore = db.createObjectStore('manager_resolutions', { keyPath: 'id' });
+          mrStore.createIndex('by-outlet', 'outletId');
+        }
+        if (!db.objectStoreNames.contains('shop_complaints')) {
+          const scStore = db.createObjectStore('shop_complaints', { keyPath: 'id' });
+          scStore.createIndex('by-outlet', 'outletId');
+        }
+        if (!db.objectStoreNames.contains('work_assignments')) {
+          const waStore = db.createObjectStore('work_assignments', { keyPath: 'id' });
+          waStore.createIndex('by-portal', 'targetPortal');
         }
       },
     });
@@ -128,6 +201,27 @@ export async function getScopedSupervisorSessions(
     [supervisorUid, outletId]
   );
   return rows.sort((a, b) => b.inspectionDate.localeCompare(a.inspectionDate));
+}
+
+export async function getLocalSessionsByDate(
+  inspectionDate: string
+): Promise<InspectionSessionRecord[]> {
+  const db = await getDb();
+  return db.getAllFromIndex('sessions', 'by-date', inspectionDate);
+}
+
+export async function getAllLocalSessionsByOutlet(
+  outletId: string
+): Promise<InspectionSessionRecord[]> {
+  const db = await getDb();
+  const all = await db.getAll('sessions');
+  return all
+    .filter((s) => s.outletId === outletId)
+    .sort(
+      (a, b) =>
+        b.inspectionDate.localeCompare(a.inspectionDate) ||
+        b.batchType.localeCompare(a.batchType)
+    );
 }
 
 export async function getLocalSession(id: string): Promise<InspectionSessionRecord | undefined> {
@@ -221,3 +315,126 @@ export async function removeAppState(key: string): Promise<void> {
   const db = await getDb();
   await db.delete('app_state', key);
 }
+
+// ---------- Factory Offline Store Helpers ----------
+
+export async function saveFactoryDraft(draft: FactoryDepartmentDraft): Promise<void> {
+  const db = await getDb();
+  await db.put('factory_drafts', draft);
+}
+
+export async function getFactoryDraft(
+  id: string
+): Promise<FactoryDepartmentDraft | undefined> {
+  const db = await getDb();
+  return db.get('factory_drafts', id);
+}
+
+export async function deleteFactoryDraft(id: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('factory_drafts', id);
+}
+
+export async function saveLocalFactorySubmission(
+  submission: FactoryDepartmentSubmission
+): Promise<void> {
+  const db = await getDb();
+  await db.put('factory_submissions', submission);
+}
+
+export async function getLocalFactorySubmissionsByDate(
+  auditDate: string
+): Promise<FactoryDepartmentSubmission[]> {
+  const db = await getDb();
+  return db.getAllFromIndex('factory_submissions', 'by-date', auditDate);
+}
+
+export async function saveLocalFactoryAudit(
+  audit: FactoryFinalAuditRecord
+): Promise<void> {
+  const db = await getDb();
+  await db.put('factory_audits', audit);
+}
+
+export async function getLocalFactoryAudit(
+  auditDate: string
+): Promise<FactoryFinalAuditRecord | undefined> {
+  const db = await getDb();
+  return db.get('factory_audits', auditDate);
+}
+
+export async function getAllLocalFactoryAudits(): Promise<FactoryFinalAuditRecord[]> {
+  const db = await getDb();
+  const rows = await db.getAll('factory_audits');
+  return rows.sort((a, b) => b.auditDate.localeCompare(a.auditDate));
+}
+
+// ---------- Managers Offline Store Helpers ----------
+
+export async function saveLocalManagerResolution(
+  resolution: ManagerWorkResolution
+): Promise<void> {
+  const db = await getDb();
+  await db.put('manager_resolutions', resolution);
+}
+
+export async function getLocalManagerResolutionsByOutlet(
+  outletId: string
+): Promise<ManagerWorkResolution[]> {
+  const db = await getDb();
+  const rows = await db.getAllFromIndex('manager_resolutions', 'by-outlet', outletId);
+  return rows.sort((a, b) => b.resolvedAtIso.localeCompare(a.resolvedAtIso));
+}
+
+export async function saveLocalShopComplaint(
+  complaint: ShopComplaintRecord
+): Promise<void> {
+  const db = await getDb();
+  await db.put('shop_complaints', complaint);
+}
+
+export async function getLocalShopComplaintsByOutlet(
+  outletId: string
+): Promise<ShopComplaintRecord[]> {
+  const db = await getDb();
+  const rows = await db.getAllFromIndex('shop_complaints', 'by-outlet', outletId);
+  return rows.sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+}
+
+export async function getAllLocalOpenIssues(): Promise<OutletOpenIssues[]> {
+  const db = await getDb();
+  return db.getAll('open_issues');
+}
+
+export async function getAllLocalManagerResolutions(): Promise<ManagerWorkResolution[]> {
+  const db = await getDb();
+  const rows = await db.getAll('manager_resolutions');
+  return rows.sort((a, b) => b.resolvedAtIso.localeCompare(a.resolvedAtIso));
+}
+
+export async function getAllLocalShopComplaints(): Promise<ShopComplaintRecord[]> {
+  const db = await getDb();
+  const rows = await db.getAll('shop_complaints');
+  return rows.sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+}
+
+// ---------- Work Assignments Offline Store Helpers ----------
+
+export async function saveLocalWorkAssignment(
+  assignment: WorkAssignment
+): Promise<void> {
+  const db = await getDb();
+  await db.put('work_assignments', assignment);
+}
+
+export async function getAllLocalWorkAssignments(): Promise<WorkAssignment[]> {
+  const db = await getDb();
+  const rows = await db.getAll('work_assignments');
+  return rows.sort((a, b) => b.assignedAtIso.localeCompare(a.assignedAtIso));
+}
+
+export async function deleteLocalWorkAssignment(id: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('work_assignments', id);
+}
+

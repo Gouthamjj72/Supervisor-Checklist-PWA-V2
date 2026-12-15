@@ -27,6 +27,8 @@ googleProvider.setCustomParameters({
   prompt: 'select_account',
 });
 
+export const FIRESTORE_QUOTA_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -53,11 +55,57 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function isQuotaExceededError(error: unknown): boolean {
+  const code = (error as { code?: string })?.code || '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const lower = msg.toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    lower.includes('quota limit exceeded') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('resource-exhausted')
+  );
+}
+
+export function isTransientOfflineError(error: unknown): boolean {
+  const code = (error as { code?: string })?.code || '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const lower = msg.toLowerCase();
+  return (
+    code === 'unavailable' ||
+    lower.includes('the client is offline') ||
+    lower.includes('could not reach cloud firestore') ||
+    lower.includes('unavailable')
+  );
+}
+
+let quotaExceededActive = false;
+const quotaListeners = new Set<(exceeded: boolean) => void>();
+
+export function reportQuotaExceeded(exceeded: boolean): void {
+  if (quotaExceededActive === exceeded) return;
+  quotaExceededActive = exceeded;
+  quotaListeners.forEach((cb) => cb(exceeded));
+}
+
+export function subscribeQuotaExceeded(
+  cb: (exceeded: boolean) => void
+): () => void {
+  quotaListeners.add(cb);
+  cb(quotaExceededActive);
+  return () => {
+    quotaListeners.delete(cb);
+  };
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isQuotaExceededError(error)) {
+    reportQuotaExceeded(true);
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -81,16 +129,20 @@ export function handleFirestoreError(
 
 let connectionTested = false;
 export async function testConnection(): Promise<void> {
-  if (connectionTested) return;
+  if (connectionTested || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return;
+  }
   connectionTested = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (
+    if (isQuotaExceededError(error)) {
+      reportQuotaExceeded(true);
+    } else if (
       error instanceof Error &&
       error.message.includes('the client is offline')
     ) {
-      console.error('Please check your Firebase configuration.');
+      console.warn('Firestore operating in offline cache mode.');
     }
   }
 }

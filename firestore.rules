@@ -117,6 +117,163 @@ service cloud.firestore {
         data.openContainers is list && data.openContainers.size() <= 20;
     }
 
+    function isValidFactoryDeptSubmission(data) {
+      return data.keys().hasAll([
+          'id', 'auditDate', 'departmentId', 'departmentName', 'status',
+          'employeeUid', 'employeeName', 'employeeEmail', 'employeeRole',
+          'submittedAtIso', 'updatedAt', 'items', 'auditTrail'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'auditDate', 'departmentId', 'departmentName', 'status',
+          'employeeUid', 'employeeName', 'employeeEmail', 'employeeRole',
+          'submittedAtIso', 'updatedAt', 'items', 'auditTrail'
+        ]) &&
+        isValidId(data.id) &&
+        data.auditDate is string && data.auditDate.size() == 10 && data.auditDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.departmentId in ['lassi', 'kulfi', 'dryfruits', 'packaging', 'washing', 'hygiene', 'security'] &&
+        data.departmentName is string && data.departmentName.size() >= 2 && data.departmentName.size() <= 80 &&
+        data.status in ['submitted'] &&
+        data.employeeUid is string && data.employeeUid.size() >= 4 && data.employeeUid.size() <= 128 &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 100 &&
+        data.employeeEmail is string && data.employeeEmail.size() >= 3 && data.employeeEmail.size() <= 160 &&
+        data.employeeRole in ['department_staff', 'department_supervisor', 'audit_manager', 'admin'] &&
+        data.submittedAtIso is string && data.submittedAtIso.size() >= 10 && data.submittedAtIso.size() <= 40 &&
+        data.updatedAt is timestamp &&
+        data.items is list && data.items.size() == 5 && data.items[0] is map &&
+        data.auditTrail is list && data.auditTrail.size() >= 1 && data.auditTrail.size() <= 60 && data.auditTrail[0] is map;
+    }
+
+    function isValidFactoryAudit(data) {
+      return data.keys().hasAll([
+          'id', 'auditDate', 'finalSubmitted', 'auditResult', 'finalAuditRemarks',
+          'physicalVerificationConfirmed', 'correctiveActionsVerified', 'criticalSafetyEscalated',
+          'auditManagerUid', 'auditManagerName', 'auditManagerEmail',
+          'selfiePhoto', 'selfieCapturedAtIso', 'finalVerifiedAtIso', 'updatedAt', 'auditTrail'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'auditDate', 'finalSubmitted', 'auditResult', 'finalAuditRemarks',
+          'physicalVerificationConfirmed', 'correctiveActionsVerified', 'criticalSafetyEscalated',
+          'auditManagerUid', 'auditManagerName', 'auditManagerEmail',
+          'selfiePhoto', 'selfieCapturedAtIso', 'finalVerifiedAtIso', 'updatedAt', 'auditTrail'
+        ]) &&
+        isValidId(data.id) &&
+        data.auditDate is string && data.auditDate.size() == 10 && data.auditDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.finalSubmitted is bool && data.finalSubmitted == true &&
+        data.auditResult in ['APPROVED', 'REJECTED', 'REINSPECTION REQUIRED'] &&
+        data.finalAuditRemarks is string && data.finalAuditRemarks.size() >= 1 && data.finalAuditRemarks.size() <= 1000 &&
+        data.physicalVerificationConfirmed is bool && data.physicalVerificationConfirmed == true &&
+        data.correctiveActionsVerified is bool &&
+        data.criticalSafetyEscalated is bool &&
+        (!data.criticalSafetyEscalated || data.auditResult != 'APPROVED') &&
+        data.auditManagerUid is string && data.auditManagerUid.size() >= 4 && data.auditManagerUid.size() <= 128 &&
+        data.auditManagerName is string && data.auditManagerName.size() >= 1 && data.auditManagerName.size() <= 100 &&
+        data.auditManagerEmail is string && data.auditManagerEmail.size() >= 3 && data.auditManagerEmail.size() <= 160 &&
+        data.selfiePhoto is string && data.selfiePhoto.size() >= 20 && data.selfiePhoto.size() <= 220000 &&
+        data.selfiePhoto.matches('^data:image/.*') &&
+        data.selfieCapturedAtIso is string && data.selfieCapturedAtIso.size() >= 10 && data.selfieCapturedAtIso.size() <= 40 &&
+        data.finalVerifiedAtIso is string && data.finalVerifiedAtIso.size() >= 10 && data.finalVerifiedAtIso.size() <= 40 &&
+        data.updatedAt is timestamp &&
+        data.auditTrail is list && data.auditTrail.size() >= 1 && data.auditTrail.size() <= 40 && data.auditTrail[0] is map;
+    }
+
+    function isValidManagerResolution(data) {
+      return data.keys().hasAll([
+          'id', 'outletId', 'outletName', 'issueKind', 'issueTitle',
+          'originalFailDetails', 'reportedDate', 'workDoneSummary', 'managerNotes',
+          'photoEvidences', 'managerUid', 'managerName', 'managerEmail',
+          'resolvedAtIso', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'outletId', 'outletName', 'issueKind', 'issueTitle',
+          'originalFailDetails', 'reportedDate', 'workDoneSummary', 'managerNotes',
+          'photoEvidences', 'managerUid', 'managerName', 'managerEmail',
+          'resolvedAtIso', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.outletId) &&
+        data.outletName is string && data.outletName.size() >= 2 && data.outletName.size() <= 100 &&
+        data.issueKind in ['checklist', 'appliance', 'container'] &&
+        data.issueTitle is string && data.issueTitle.size() >= 1 && data.issueTitle.size() <= 200 &&
+        data.originalFailDetails is string && data.originalFailDetails.size() <= 600 &&
+        data.reportedDate is string && data.reportedDate.size() <= 20 &&
+        data.workDoneSummary is string && data.workDoneSummary.size() >= 2 && data.workDoneSummary.size() <= 700 &&
+        data.managerNotes is string && data.managerNotes.size() <= 600 &&
+        data.photoEvidences is list && data.photoEvidences.size() <= 6 &&
+        data.managerUid is string && data.managerUid.size() >= 4 && data.managerUid.size() <= 128 &&
+        data.managerName is string && data.managerName.size() >= 1 && data.managerName.size() <= 100 &&
+        data.managerEmail is string && data.managerEmail.size() >= 3 && data.managerEmail.size() <= 160 &&
+        data.resolvedAtIso is string && data.resolvedAtIso.size() >= 10 && data.resolvedAtIso.size() <= 40 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidShopComplaint(data) {
+      return data.keys().hasAll([
+          'id', 'outletId', 'outletName', 'title', 'category', 'remarks',
+          'photoEvidences', 'status', 'createdByUid', 'createdByName', 'createdByEmail',
+          'createdAtIso', 'workDoneNotes', 'workDonePhotos', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'outletId', 'outletName', 'title', 'category', 'remarks',
+          'photoEvidences', 'status', 'createdByUid', 'createdByName', 'createdByEmail',
+          'createdAtIso', 'workDoneNotes', 'workDonePhotos',
+          'resolvedByName', 'resolvedAtIso', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.outletId) &&
+        data.outletName is string && data.outletName.size() >= 2 && data.outletName.size() <= 100 &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.category is string && data.category.size() >= 2 && data.category.size() <= 80 &&
+        data.remarks is string && data.remarks.size() >= 1 && data.remarks.size() <= 600 &&
+        data.photoEvidences is list && data.photoEvidences.size() <= 6 &&
+        data.status in ['open', 'work_done'] &&
+        data.createdByUid is string && data.createdByUid.size() >= 4 && data.createdByUid.size() <= 128 &&
+        data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100 &&
+        data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 160 &&
+        data.createdAtIso is string && data.createdAtIso.size() >= 10 && data.createdAtIso.size() <= 40 &&
+        data.workDoneNotes is string && data.workDoneNotes.size() <= 600 &&
+        data.workDonePhotos is list && data.workDonePhotos.size() <= 6 &&
+        (!('resolvedByName' in data) || (data.resolvedByName is string && data.resolvedByName.size() <= 100)) &&
+        (!('resolvedAtIso' in data) || (data.resolvedAtIso is string && data.resolvedAtIso.size() <= 40)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkAssignment(data) {
+      return data.keys().hasAll([
+          'id', 'targetPortal', 'targetScopeId', 'targetScopeName',
+          'assignedToName', 'assignedToDepartment', 'title', 'instructions',
+          'priority', 'status', 'dueDate', 'assignedByUid', 'assignedByName',
+          'assignedAtIso', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'targetPortal', 'targetScopeId', 'targetScopeName',
+          'assignedToName', 'assignedToDepartment', 'title', 'instructions',
+          'sourceContext', 'priority', 'status', 'dueDate',
+          'assignedByUid', 'assignedByName', 'assignedAtIso',
+          'completionNotes', 'completedByName', 'completedAtIso',
+          'updatedAt', 'authPin'
+        ]) &&
+        isValidId(data.id) &&
+        data.targetPortal in ['outlet', 'factory', 'manager'] &&
+        data.targetScopeId is string && data.targetScopeId.size() >= 2 && data.targetScopeId.size() <= 128 &&
+        data.targetScopeName is string && data.targetScopeName.size() >= 2 && data.targetScopeName.size() <= 120 &&
+        data.assignedToName is string && data.assignedToName.size() >= 2 && data.assignedToName.size() <= 100 &&
+        data.assignedToDepartment is string && data.assignedToDepartment.size() >= 2 && data.assignedToDepartment.size() <= 100 &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.instructions is string && data.instructions.size() >= 2 && data.instructions.size() <= 800 &&
+        (!('sourceContext' in data) || (data.sourceContext is string && data.sourceContext.size() <= 240)) &&
+        data.priority in ['normal', 'high', 'urgent'] &&
+        data.status in ['assigned', 'in_progress', 'completed'] &&
+        data.dueDate is string && data.dueDate.size() == 10 && data.dueDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.assignedByUid is string && data.assignedByUid.size() >= 4 && data.assignedByUid.size() <= 128 &&
+        data.assignedByName is string && data.assignedByName.size() >= 1 && data.assignedByName.size() <= 100 &&
+        data.assignedAtIso is string && data.assignedAtIso.size() >= 10 && data.assignedAtIso.size() <= 40 &&
+        (!('completionNotes' in data) || (data.completionNotes is string && data.completionNotes.size() <= 600)) &&
+        (!('completedByName' in data) || (data.completedByName is string && data.completedByName.size() <= 100)) &&
+        (!('completedAtIso' in data) || (data.completedAtIso is string && data.completedAtIso.size() <= 40)) &&
+        (!('authPin' in data) || (data.authPin is string && data.authPin.size() <= 16)) &&
+        data.updatedAt is timestamp;
+    }
+
     // Admin UID registry (requires verified Google user + valid Management PIN)
     match /admins/{uid} {
       allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
@@ -228,7 +385,7 @@ service cloud.firestore {
               'supervisorName', 'supervisorEmail', 'editHistory'
             ])
           ) ||
-          // Action 3: Management Reopen with PIN 3560 (immutable audit answers & original timestamp)
+          // Action 3: Management Reopen with PIN (immutable audit answers & original timestamp)
           (
             existing().status == 'locked' &&
             incoming().status == 'reopened' &&
@@ -255,6 +412,29 @@ service cloud.firestore {
               'status', 'updatedAt', 'checklistItems', 'appliances', 'containers', 'absentStaff',
               'summary', 'editHistory', 'editPin'
             ])
+          ) ||
+          // Action 5: Manager cross-check resolution (Work Done -> Pass with tracked editHistory)
+          (
+            isVerifiedUser() &&
+            existing().status == 'locked' &&
+            incoming().status == 'locked' &&
+            incoming().selfiePhoto == existing().selfiePhoto &&
+            incoming().selfieCapturedAt == existing().selfieCapturedAt &&
+            incoming().supervisorApproved == existing().supervisorApproved &&
+            incoming().reopenHistory == existing().reopenHistory &&
+            'editHistory' in incoming() &&
+            (
+              (!('editHistory' in existing()) && incoming().editHistory.size() >= 1) ||
+              (
+                'editHistory' in existing() && (
+                  (existing().editHistory.size() < 40 && incoming().editHistory.size() >= existing().editHistory.size() + 1) ||
+                  (existing().editHistory.size() == 40 && incoming().editHistory.size() == 40)
+                )
+              )
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'updatedAt', 'checklistItems', 'appliances', 'containers', 'summary', 'editHistory'
+            ])
           )
         );
       allow delete: if isValidId(sessionId) && (
@@ -273,6 +453,158 @@ service cloud.firestore {
         incoming().outletId == outletId &&
         incoming().updatedAt == request.time;
       allow delete: if isValidId(outletId) && (isVerifiedUser() || isAdmin());
+    }
+
+    // Factory Department Submissions (7 departments x 5 checkpoints each)
+    match /factory_department_submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && (
+        resource == null || isVerifiedUser() || isAdmin()
+      );
+      allow list: if (isVerifiedUser() || isAdmin()) &&
+        resource.data.auditDate is string &&
+        request.query.limit != null && request.query.limit <= 50;
+      allow create: if isValidId(submissionId) &&
+        (isVerifiedUser() || isAdmin()) &&
+        isValidFactoryDeptSubmission(incoming()) &&
+        incoming().id == submissionId &&
+        incoming().employeeUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(submissionId) &&
+        (isVerifiedUser() || isAdmin()) &&
+        isValidFactoryDeptSubmission(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().auditDate == existing().auditDate &&
+        incoming().departmentId == existing().departmentId &&
+        incoming().submittedAtIso == existing().submittedAtIso &&
+        incoming().updatedAt == request.time &&
+        (
+          (existing().auditTrail.size() < 60 && incoming().auditTrail.size() >= existing().auditTrail.size() + 1) ||
+          (existing().auditTrail.size() == 60 && incoming().auditTrail.size() == 60)
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'items', 'auditTrail', 'updatedAt'
+        ]);
+      allow delete: if isValidId(submissionId) && isAdmin();
+    }
+
+    // Factory Final Audit Verification (Audit Manager verification & mandatory live selfie)
+    match /factory_audits/{auditDate} {
+      allow get: if isValidId(auditDate) && (
+        resource == null || isVerifiedUser() || isAdmin()
+      );
+      allow list: if (isVerifiedUser() || isAdmin()) &&
+        resource.data.auditDate is string &&
+        request.query.limit != null && request.query.limit <= 30;
+      allow create: if isValidId(auditDate) &&
+        (isVerifiedUser() || isAdmin()) &&
+        isValidFactoryAudit(incoming()) &&
+        incoming().id == auditDate &&
+        incoming().auditDate == auditDate &&
+        incoming().auditManagerUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(auditDate) &&
+        (isAdmin() || (isVerifiedUser() && existing().auditManagerUid == request.auth.uid)) &&
+        isValidFactoryAudit(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().auditDate == existing().auditDate &&
+        incoming().auditManagerUid == existing().auditManagerUid &&
+        incoming().updatedAt == request.time &&
+        (
+          (existing().auditTrail.size() < 40 && incoming().auditTrail.size() >= existing().auditTrail.size() + 1) ||
+          (existing().auditTrail.size() == 40 && incoming().auditTrail.size() == 40)
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'auditResult', 'finalAuditRemarks', 'correctiveActionsVerified',
+          'criticalSafetyEscalated', 'auditTrail', 'updatedAt'
+        ]);
+      allow delete: if isValidId(auditDate) && isAdmin();
+    }
+
+    // Manager Work Done Resolutions (cross-check fail details -> Work Done / Pass)
+    match /manager_resolutions/{resolutionId} {
+      allow get: if isValidId(resolutionId) && (
+        resource == null || isVerifiedUser() || isAdmin()
+      );
+      allow list: if (isVerifiedUser() || isAdmin()) &&
+        resource.data.outletId is string &&
+        request.query.limit != null && request.query.limit <= 50;
+      allow create: if isValidId(resolutionId) &&
+        (isVerifiedUser() || isAdmin()) &&
+        isValidManagerResolution(incoming()) &&
+        incoming().id == resolutionId &&
+        incoming().managerUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(resolutionId) && isAdmin();
+    }
+
+    // Shop Complaints & Pending Requirements logged/resolved by Managers
+    match /shop_complaints/{complaintId} {
+      allow get: if isValidId(complaintId) && (
+        resource == null || isVerifiedUser() || isAdmin()
+      );
+      allow list: if (isVerifiedUser() || isAdmin()) &&
+        resource.data.outletId is string &&
+        request.query.limit != null && request.query.limit <= 50;
+      allow create: if isValidId(complaintId) &&
+        (isVerifiedUser() || isAdmin()) &&
+        isValidShopComplaint(incoming()) &&
+        incoming().id == complaintId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(complaintId) &&
+        (isVerifiedUser() || isAdmin()) &&
+        isValidShopComplaint(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().outletId == existing().outletId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAtIso == existing().createdAtIso &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'workDoneNotes', 'workDonePhotos', 'resolvedByName', 'resolvedAtIso', 'updatedAt'
+        ]);
+      allow delete: if isValidId(complaintId) && isAdmin();
+    }
+
+    // Cross-Portal Work Assignments (Assigned by Management, completed by staff/departments/managers)
+    match /work_assignments/{assignmentId} {
+      allow get: if isValidId(assignmentId) && (
+        resource == null || isVerifiedUser() || isAdmin()
+      );
+      allow list: if (isVerifiedUser() || isAdmin()) &&
+        resource.data.targetPortal in ['outlet', 'factory', 'manager'] &&
+        request.query.limit != null && request.query.limit <= 60;
+      allow create: if isValidId(assignmentId) &&
+        (isAdmin() || (isVerifiedUser() && 'authPin' in incoming() && incoming().authPin == '3560')) &&
+        isValidWorkAssignment(incoming()) &&
+        incoming().id == assignmentId &&
+        incoming().assignedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(assignmentId) &&
+        isValidWorkAssignment(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().targetPortal == existing().targetPortal &&
+        incoming().targetScopeId == existing().targetScopeId &&
+        incoming().assignedByUid == existing().assignedByUid &&
+        incoming().assignedAtIso == existing().assignedAtIso &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            (isAdmin() || (isVerifiedUser() && 'authPin' in incoming() && incoming().authPin == '3560')) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'assignedToName', 'assignedToDepartment', 'title', 'instructions',
+              'priority', 'dueDate', 'status', 'completionNotes', 'completedByName',
+              'completedAtIso', 'updatedAt', 'authPin'
+            ])
+          ) ||
+          (
+            isVerifiedUser() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'completionNotes', 'completedByName', 'completedAtIso', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(assignmentId) && isAdmin();
     }
   }
 }

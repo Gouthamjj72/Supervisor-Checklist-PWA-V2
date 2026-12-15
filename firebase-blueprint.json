@@ -97,7 +97,7 @@
     },
     "AdminUser": {
       "title": "AdminUser",
-      "description": "Optional Google-authenticated management account marker.",
+      "description": "Google-authenticated management account marker.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 4, "maxLength": 128 },
@@ -105,6 +105,202 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "createdAt"]
+    },
+    "FactoryDepartmentSubmission": {
+      "title": "FactoryDepartmentSubmission",
+      "description": "Independent daily inspection submission for one of the 7 Factory departments (5 checkpoints each).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "auditDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "departmentId": { "type": "string", "enum": ["lassi", "kulfi", "dryfruits", "packaging", "washing", "hygiene", "security"] },
+        "departmentName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["pending", "submitted"] },
+        "employeeUid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "employeeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "employeeEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "employeeRole": { "type": "string", "enum": ["department_staff", "department_supervisor", "audit_manager", "admin"] },
+        "submittedAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "items": { "type": "array" },
+        "auditTrail": { "type": "array" }
+      },
+      "required": [
+        "id",
+        "auditDate",
+        "departmentId",
+        "departmentName",
+        "status",
+        "employeeUid",
+        "employeeName",
+        "employeeEmail",
+        "employeeRole",
+        "submittedAtIso",
+        "updatedAt",
+        "items",
+        "auditTrail"
+      ]
+    },
+    "FactoryFinalAudit": {
+      "title": "FactoryFinalAudit",
+      "description": "Audit Manager final physical verification, live selfie, escalation checks, and final audit result for a date.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 10, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "auditDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "finalSubmitted": { "type": "boolean" },
+        "auditResult": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "REINSPECTION REQUIRED"] },
+        "finalAuditRemarks": { "type": "string", "maxLength": 1000 },
+        "physicalVerificationConfirmed": { "type": "boolean" },
+        "correctiveActionsVerified": { "type": "boolean" },
+        "criticalSafetyEscalated": { "type": "boolean" },
+        "auditManagerUid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "auditManagerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "auditManagerEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "selfiePhoto": { "type": "string", "minLength": 20, "maxLength": 220000 },
+        "selfieCapturedAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "finalVerifiedAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "auditTrail": { "type": "array" }
+      },
+      "required": [
+        "id",
+        "auditDate",
+        "finalSubmitted",
+        "auditResult",
+        "finalAuditRemarks",
+        "physicalVerificationConfirmed",
+        "correctiveActionsVerified",
+        "criticalSafetyEscalated",
+        "auditManagerUid",
+        "auditManagerName",
+        "auditManagerEmail",
+        "selfiePhoto",
+        "selfieCapturedAtIso",
+        "finalVerifiedAtIso",
+        "updatedAt",
+        "auditTrail"
+      ]
+    },
+    "ManagerWorkResolution": {
+      "title": "ManagerWorkResolution",
+      "description": "Manager cross-check record marking a supervisor fail or pending issue as Work Done (Pass).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "outletId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "outletName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "issueKind": { "type": "string", "enum": ["checklist", "appliance", "container"] },
+        "issueTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "originalFailDetails": { "type": "string", "maxLength": 600 },
+        "reportedDate": { "type": "string", "maxLength": 20 },
+        "workDoneSummary": { "type": "string", "minLength": 2, "maxLength": 700 },
+        "managerNotes": { "type": "string", "maxLength": 600 },
+        "photoEvidences": { "type": "array" },
+        "managerUid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "managerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "managerEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "resolvedAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "outletId",
+        "outletName",
+        "issueKind",
+        "issueTitle",
+        "workDoneSummary",
+        "managerUid",
+        "managerName",
+        "managerEmail",
+        "resolvedAtIso",
+        "createdAt"
+      ]
+    },
+    "ShopComplaint": {
+      "title": "ShopComplaint",
+      "description": "Shop complaint or pending supervisor requirement logged and resolved by Managers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "outletId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "outletName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "category": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "remarks": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "photoEvidences": { "type": "array" },
+        "status": { "type": "string", "enum": ["open", "work_done"] },
+        "createdByUid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdByEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "createdAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "workDoneNotes": { "type": "string", "maxLength": 600 },
+        "workDonePhotos": { "type": "array" },
+        "resolvedByName": { "type": "string", "maxLength": 100 },
+        "resolvedAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "outletId",
+        "outletName",
+        "title",
+        "category",
+        "remarks",
+        "photoEvidences",
+        "status",
+        "createdByUid",
+        "createdByName",
+        "createdByEmail",
+        "createdAtIso",
+        "workDoneNotes",
+        "workDonePhotos",
+        "updatedAt"
+      ]
+    },
+    "WorkAssignment": {
+      "title": "WorkAssignment",
+      "description": "Work task assigned by Management/Admin to respective persons or departments across Outlet, Factory, or Managers portals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "targetPortal": { "type": "string", "enum": ["outlet", "factory", "manager"] },
+        "targetScopeId": { "type": "string" },
+        "targetScopeName": { "type": "string" },
+        "assignedToName": { "type": "string" },
+        "assignedToDepartment": { "type": "string" },
+        "title": { "type": "string" },
+        "instructions": { "type": "string" },
+        "sourceContext": { "type": "string" },
+        "priority": { "type": "string", "enum": ["normal", "high", "urgent"] },
+        "status": { "type": "string", "enum": ["assigned", "in_progress", "completed"] },
+        "dueDate": { "type": "string" },
+        "assignedByUid": { "type": "string" },
+        "assignedByName": { "type": "string" },
+        "assignedAtIso": { "type": "string" },
+        "completionNotes": { "type": "string" },
+        "completedByName": { "type": "string" },
+        "completedAtIso": { "type": "string" },
+        "updatedAt": { "type": "object" },
+        "authPin": { "type": "string" }
+      },
+      "required": [
+        "id",
+        "targetPortal",
+        "targetScopeId",
+        "targetScopeName",
+        "assignedToName",
+        "assignedToDepartment",
+        "title",
+        "instructions",
+        "priority",
+        "status",
+        "dueDate",
+        "assignedByUid",
+        "assignedByName",
+        "assignedAtIso",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -127,6 +323,26 @@
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Authorized admin UID registry."
+    },
+    "/factory_department_submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/FactoryDepartmentSubmission" },
+      "description": "Independent daily submissions for each of the 7 Factory departments."
+    },
+    "/factory_audits/{auditDate}": {
+      "schema": { "$ref": "#/entities/FactoryFinalAudit" },
+      "description": "Daily Factory Final Audit Manager verification and mandatory live selfie records."
+    },
+    "/manager_resolutions/{resolutionId}": {
+      "schema": { "$ref": "#/entities/ManagerWorkResolution" },
+      "description": "Manager cross-check records marking shop fail items as Work Done (Pass)."
+    },
+    "/shop_complaints/{complaintId}": {
+      "schema": { "$ref": "#/entities/ShopComplaint" },
+      "description": "Shop complaints and supervisor requirements logged and resolved with photos and remarks."
+    },
+    "/work_assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/WorkAssignment" },
+      "description": "Work assignments issued by Management while tracking Outlet, Factory, and Managers portals."
     }
   }
 }

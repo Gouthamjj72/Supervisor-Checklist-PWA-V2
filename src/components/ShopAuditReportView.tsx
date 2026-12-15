@@ -338,7 +338,13 @@ export const ShopAuditReportView: React.FC<ShopAuditReportViewProps> = ({
                       <span className="font-semibold text-slate-900">
                         {eh.editedByName}{' '}
                         <span className="text-[11px] font-medium text-slate-500">
-                          ({eh.editedByRole === 'admin' ? 'Management' : 'Supervisor'})
+                          (
+                          {eh.editedByRole === 'admin'
+                            ? 'Management'
+                            : eh.editedByRole === 'manager'
+                            ? 'Manager'
+                            : 'Supervisor'}
+                          )
                         </span>
                       </span>
                       <span className="text-[11px] text-slate-500 tabular-nums">
