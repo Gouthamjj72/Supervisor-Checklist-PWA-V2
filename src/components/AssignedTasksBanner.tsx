@@ -17,6 +17,7 @@ import {
   WorkAssignmentStatus,
 } from '../types/audit';
 import { formatTimestamp } from '../utils/imageCompress';
+import { ConfirmActionModal } from './ConfirmActionModal';
 
 interface AssignedTasksBannerProps {
   portal: WorkAssignmentPortal;
@@ -38,24 +39,32 @@ export const AssignedTasksBanner: React.FC<AssignedTasksBannerProps> = ({
   const [notesInput, setNotesInput] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    task: WorkAssignment;
+    status: WorkAssignmentStatus;
+    notes?: string;
+  } | null>(null);
 
-  const refreshTasks = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg('');
-    try {
-      const list = await loadPortalWorkAssignments(portal, scopeId);
-      setTasks(list);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Could not load assigned tasks.'
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [portal, scopeId]);
+  const refreshTasks = useCallback(
+    async (forceRefresh = false) => {
+      setLoading(true);
+      setErrorMsg('');
+      try {
+        const list = await loadPortalWorkAssignments(portal, scopeId, { forceRefresh });
+        setTasks(list);
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Could not load assigned tasks.'
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [portal, scopeId]
+  );
 
   useEffect(() => {
-    refreshTasks();
+    refreshTasks(false);
   }, [refreshTasks]);
 
   const openTasks = useMemo(
@@ -112,7 +121,7 @@ export const AssignedTasksBanner: React.FC<AssignedTasksBannerProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={refreshTasks}
+            onClick={() => refreshTasks(true)}
             disabled={loading}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
           >
@@ -220,7 +229,9 @@ export const AssignedTasksBanner: React.FC<AssignedTasksBannerProps> = ({
                       <button
                         type="button"
                         disabled={busyId === task.id}
-                        onClick={() => handleUpdateStatus(task, 'in_progress')}
+                        onClick={() =>
+                          setPendingConfirm({ task, status: 'in_progress' })
+                        }
                         className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
                       >
                         <Play className="h-3 w-3" />
@@ -260,11 +271,12 @@ export const AssignedTasksBanner: React.FC<AssignedTasksBannerProps> = ({
                       type="button"
                       disabled={busyId === task.id}
                       onClick={() =>
-                        handleUpdateStatus(
+                        setPendingConfirm({
                           task,
-                          'completed',
-                          notesInput.trim() || `Completed by ${actorName}`
-                        )
+                          status: 'completed',
+                          notes:
+                            notesInput.trim() || `Completed by ${actorName}`,
+                        })
                       }
                       className="min-h-[38px] rounded-lg bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-700"
                     >
@@ -284,6 +296,35 @@ export const AssignedTasksBanner: React.FC<AssignedTasksBannerProps> = ({
           ))}
         </div>
       )}
+      <ConfirmActionModal
+        open={Boolean(pendingConfirm)}
+        title={
+          pendingConfirm?.status === 'completed'
+            ? 'Mark Task Completed in Google Drive?'
+            : 'Start Assigned Task in Google Drive?'
+        }
+        description={
+          pendingConfirm
+            ? `This will update "${pendingConfirm.task.title}" (${pendingConfirm.task.targetScopeName}) to "${
+                pendingConfirm.status === 'completed' ? 'Completed' : 'In Progress'
+              }" and sync the update to Google Drive.`
+            : ''
+        }
+        confirmLabel={
+          pendingConfirm?.status === 'completed'
+            ? 'Save Completed Status'
+            : 'Confirm & Update Drive'
+        }
+        tone={pendingConfirm?.status === 'completed' ? 'emerald' : 'amber'}
+        busy={Boolean(pendingConfirm && busyId === pendingConfirm.task.id)}
+        onConfirm={async () => {
+          if (!pendingConfirm) return;
+          const req = pendingConfirm;
+          await handleUpdateStatus(req.task, req.status, req.notes);
+          setPendingConfirm(null);
+        }}
+        onCancel={() => setPendingConfirm(null)}
+      />
     </section>
   );
 };

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { signInWithPopup, signOut, User } from 'firebase/auth';
+import { User } from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   Download,
   Factory,
   FileText,
+  HardDrive,
   KeyRound,
   LogOut,
   Minus,
@@ -35,7 +36,11 @@ import {
   validateDepartmentChecklist,
   verifyDepartmentCorrectiveAction,
 } from '../services/factoryService';
-import { auth, googleProvider } from '../services/firebase';
+import {
+  signInWithGoogleAndDrive,
+  signOutGoogle,
+  subscribeDriveToken,
+} from '../services/firebase';
 import { getFactoryDraft, saveFactoryDraft } from '../services/offlineDb';
 import {
   ChecklistStatus,
@@ -54,7 +59,9 @@ import {
   getTodayDateString,
 } from '../utils/imageCompress';
 import { AssignedTasksBanner } from './AssignedTasksBanner';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import { FactoryLiveSelfieCard } from './FactoryLiveSelfieCard';
+import { GoogleSignInButton } from './GoogleSignInButton';
 import { MultiPhotoEvidenceEditor } from './MultiPhotoEvidenceEditor';
 
 interface FactoryPortalProps {
@@ -110,6 +117,18 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [toastMsg, setToastMsg] = useState('');
+  const [driveConnected, setDriveConnected] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    tone?: 'primary' | 'danger' | 'amber' | 'emerald';
+    run: () => Promise<void>;
+  } | null>(null);
+
+  useEffect(() => {
+    return subscribeDriveToken(setDriveConnected);
+  }, []);
 
   useEffect(() => {
     if (!firebaseUser) {
@@ -194,7 +213,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
 
   useEffect(() => {
     refreshData();
-  }, [refreshData]);
+  }, [refreshData, driveConnected]);
 
   const metrics = useMemo(() => {
     let completedDepts = 0;
@@ -277,7 +296,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     setErrorMsg('');
     setUnauthorizedDomain(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithGoogleAndDrive();
     } catch (err: unknown) {
       const fbErr = err as { code?: string; message?: string };
       if (fbErr?.code === 'auth/unauthorized-domain') {
@@ -349,15 +368,10 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     });
   };
 
-  const handleSubmitDepartment = async (deptId: FactoryDepartmentId) => {
+  const executeSubmitDepartment = async (deptId: FactoryDepartmentId) => {
     const tpl = FACTORY_DEPARTMENTS.find((d) => d.id === deptId);
     if (!tpl) return;
     const items = draftItemsByDept[deptId] || [];
-    const errors = validateDepartmentChecklist(items);
-    if (errors.length > 0) {
-      setErrorMsg(`${tpl.name}: ${errors[0]}`);
-      return;
-    }
 
     setSaving(true);
     setErrorMsg('');
@@ -375,7 +389,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
       });
       setSubmissions((prev) => ({ ...prev, [deptId]: saved }));
       setDraftItemsByDept((prev) => ({ ...prev, [deptId]: saved.items }));
-      showToast(`${tpl.name} saved.`);
+      showToast(`${tpl.name} saved to Google Drive.`);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not submit department checklist.'
@@ -385,7 +399,30 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     }
   };
 
-  const handleSubmitAllReady = async () => {
+  const handleSubmitDepartment = (deptId: FactoryDepartmentId) => {
+    const tpl = FACTORY_DEPARTMENTS.find((d) => d.id === deptId);
+    if (!tpl) return;
+    const items = draftItemsByDept[deptId] || [];
+    const errors = validateDepartmentChecklist(items);
+    if (errors.length > 0) {
+      setErrorMsg(`${tpl.name}: ${errors[0]}`);
+      return;
+    }
+    const isUpdate = Boolean(submissions[deptId]);
+    setConfirmAction({
+      title: isUpdate
+        ? `Update ${tpl.name} in Google Drive?`
+        : `Submit ${tpl.name} to Google Drive?`,
+      description: `This will ${
+        isUpdate ? 'overwrite' : 'save'
+      } the ${tpl.name} inspection (${auditDate}) as JSON with attached photo evidence in Google Drive.`,
+      confirmLabel: isUpdate ? 'Update in Drive' : 'Submit to Drive',
+      tone: 'amber',
+      run: () => executeSubmitDepartment(deptId),
+    });
+  };
+
+  const executeSubmitAllReady = async () => {
     if (readyUnsubmittedDepts.length === 0) return;
     setSaving(true);
     setErrorMsg('');
@@ -408,7 +445,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
         setDraftItemsByDept((prev) => ({ ...prev, [tpl.id]: saved.items }));
         count++;
       }
-      showToast(`Submitted ${count} department checklist(s).`);
+      showToast(`Submitted ${count} department checklist(s) to Google Drive.`);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not submit ready departments.'
@@ -418,7 +455,20 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     }
   };
 
-  const handleToggleCorrectiveVerified = async (
+  const handleSubmitAllReady = () => {
+    if (readyUnsubmittedDepts.length === 0) return;
+    setConfirmAction({
+      title: `Submit ${readyUnsubmittedDepts.length} Ready Department(s) to Google Drive?`,
+      description: `Departments: ${readyUnsubmittedDepts
+        .map((d) => d.name)
+        .join(', ')}. Each checklist (${auditDate}) will be saved to Google Drive.`,
+      confirmLabel: `Save ${readyUnsubmittedDepts.length} to Drive`,
+      tone: 'amber',
+      run: executeSubmitAllReady,
+    });
+  };
+
+  const executeToggleCorrectiveVerified = async (
     deptId: FactoryDepartmentId,
     itemId: string,
     verified: boolean
@@ -468,7 +518,26 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     }
   };
 
-  const handleSubmitFinalAudit = async () => {
+  const handleToggleCorrectiveVerified = (
+    deptId: FactoryDepartmentId,
+    itemId: string,
+    verified: boolean
+  ) => {
+    const sub = submissions[deptId];
+    if (!sub) return;
+    const targetItem = sub.items.find((i) => i.itemId === itemId);
+    setConfirmAction({
+      title: verified
+        ? 'Verify Corrective Action in Google Drive?'
+        : 'Reopen Corrective Action in Google Drive?',
+      description: `This updates "${targetItem?.title || 'Checkpoint'}" in ${sub.departmentName} (${auditDate}) on Google Drive.`,
+      confirmLabel: verified ? 'Verify & Save to Drive' : 'Reopen & Save to Drive',
+      tone: verified ? 'emerald' : 'amber',
+      run: () => executeToggleCorrectiveVerified(deptId, itemId, verified),
+    });
+  };
+
+  const executeSubmitFinalAudit = async () => {
     setSaving(true);
     setErrorMsg('');
     try {
@@ -485,7 +554,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
         existingFinalAudit: finalAudit,
       });
       setFinalAudit(record);
-      showToast(`Final Factory Audit submitted (${record.auditResult}).`);
+      showToast(`Final Factory Audit submitted to Google Drive (${record.auditResult}).`);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not submit Final Factory Audit.'
@@ -493,6 +562,16 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSubmitFinalAudit = () => {
+    setConfirmAction({
+      title: 'Submit Final Factory Audit to Google Drive?',
+      description: `Finalize ${auditDate} factory audit with decision "${finalResult}", live selfie, and manager verification. This saves the locked final audit record to Google Drive.`,
+      confirmLabel: 'Finalize & Save to Drive',
+      tone: finalResult === 'APPROVED' ? 'emerald' : 'amber',
+      run: executeSubmitFinalAudit,
+    });
   };
 
   // Audit Manager Login Gate when accessed standalone
@@ -537,14 +616,12 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                   </code>
                 </div>
               )}
-              <button
-                type="button"
-                disabled={authLoading}
+              <GoogleSignInButton
                 onClick={handleGoogleSignIn}
-                className="w-full min-h-[48px] rounded-xl bg-amber-700 px-4 text-sm font-semibold text-white hover:bg-amber-800 transition-colors disabled:opacity-60"
-              >
-                {authLoading ? 'Signing in…' : 'Sign in with Google'}
-              </button>
+                disabled={authLoading}
+                label={authLoading ? 'Signing in…' : 'Sign in with Google'}
+                className="w-full"
+              />
             </div>
           ) : (
             <form onSubmit={handleUnlockFactory} className="space-y-4">
@@ -560,13 +637,28 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                   onClick={() => {
                     setFactorySession(null);
                     setLoginCodeInput('');
-                    signOut(auth);
+                    void signOutGoogle();
                   }}
                   className="shrink-0 font-semibold text-amber-700 hover:underline"
                 >
                   Switch
                 </button>
               </div>
+
+              {!driveConnected && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <HardDrive className="h-4 w-4 shrink-0 text-amber-700" />
+                    <span>Connect Google Drive to sync factory records</span>
+                  </div>
+                  <GoogleSignInButton
+                    onClick={handleGoogleSignIn}
+                    disabled={authLoading}
+                    label={authLoading ? 'Connecting…' : 'Connect Google Drive'}
+                    className="w-full !min-h-[40px] !text-xs"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1.5">
@@ -687,7 +779,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                 onClick={() => {
                   setFactorySession(null);
                   setLoginCodeInput('');
-                  signOut(auth);
+                  void signOutGoogle();
                 }}
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50"
               >
@@ -1491,6 +1583,21 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
           </div>
         </div>
       )}
+      <ConfirmActionModal
+        open={Boolean(confirmAction)}
+        title={confirmAction?.title || ''}
+        description={confirmAction?.description || ''}
+        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Drive'}
+        tone={confirmAction?.tone || 'amber'}
+        busy={saving}
+        onConfirm={async () => {
+          if (!confirmAction) return;
+          const fn = confirmAction.run;
+          setConfirmAction(null);
+          await fn();
+        }}
+        onCancel={() => setConfirmAction(null)}
+      />
     </div>
   );
 };

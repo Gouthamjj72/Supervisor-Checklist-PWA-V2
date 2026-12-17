@@ -1,20 +1,4 @@
 import {
-  collection,
-  deleteDoc,
-  deleteField,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import {
   DEFAULT_APPLIANCES,
   DEFAULT_CONTAINERS,
   DEFAULT_OUTLETS,
@@ -30,23 +14,32 @@ import {
   PhotoEvidence,
   ReopenRecord,
 } from '../types/audit';
-import { slugifyId } from '../utils/imageCompress';
+import { getTodayDateString, slugifyId } from '../utils/imageCompress';
 import {
   computeEditChangesSummary,
   computeSessionSummary,
 } from '../utils/sessionDiff';
 import {
+  DEFAULT_DRIVE_PAGE_SIZE,
+  deleteDriveFileByName,
+  DriveFileMeta,
+  isDriveAuthError,
+  listDriveFiles,
+  listDriveFilesPaginated,
+  MAX_DRIVE_PAGE_SIZE,
+  readDriveJsonByName,
+  readDriveJsonFile,
+  upsertDriveJsonFile,
+} from './driveStorageService';
+import {
   auth,
-  db,
-  handleFirestoreError,
-  isQuotaExceededError,
+  hasDriveAccess,
   isTransientOfflineError,
-  OperationType,
-  reportQuotaExceeded,
 } from './firebase';
 import {
   deleteDraft,
   deleteLocalSession,
+  getAllLocalSessionsByOutlet,
   getAppState,
   getCachedConfig,
   getCachedOpenIssues,
@@ -55,6 +48,10 @@ import {
   getLocalSessionsByDate,
   getQueuedSyncItems,
   getScopedSupervisorSessions,
+  invalidateCacheKey,
+  invalidateCachePrefix,
+  isCacheFresh,
+  markCacheFresh,
   queueSessionForSync,
   removeQueuedSyncItem,
   saveCachedConfig,
@@ -64,25 +61,16 @@ import {
   setAppState,
 } from './offlineDb';
 
-const CACHE_TTL_MS = 15 * 60 * 1000;
+const CONFIG_CACHE_TTL_MS = 60 * 60 * 1000;
+const OPERATIONAL_CACHE_TTL_MS = 3 * 60 * 1000;
+const ADMIN_PAST_DATE_TTL_MS = 10 * 60 * 1000;
 
-async function isCacheFresh(key: string): Promise<boolean> {
-  try {
-    const raw = await getAppState(key);
-    if (!raw) return false;
-    const ts = Number(raw);
-    return Number.isFinite(ts) && Date.now() - ts < CACHE_TTL_MS;
-  } catch {
-    return false;
-  }
+export function sessionDriveFileName(sessionId: string): string {
+  return `session__${sessionId}.json`;
 }
 
-async function markCacheFresh(key: string): Promise<void> {
-  try {
-    await setAppState(key, String(Date.now()));
-  } catch {
-    // ignore cache timestamp errors
-  }
+export function openIssuesDriveFileName(outletId: string): string {
+  return `open_issues__${outletId}.json`;
 }
 
 function getCutoffDateString(daysAgo: number): string {
@@ -91,18 +79,30 @@ function getCutoffDateString(daysAgo: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function tsToIso(val: unknown, fallback: string): string {
-  if (val instanceof Timestamp) {
-    return val.toDate().toISOString();
-  }
-  if (typeof val === 'string') return val;
-  return fallback;
+async function shouldDownloadDriveFile(
+  file: DriveFileMeta,
+  hasLocalRecord: boolean,
+  forceRefresh = false
+): Promise<boolean> {
+  if (forceRefresh || !hasLocalRecord) return true;
+  if (!file.modifiedTime) return true;
+  const knownMod = await getAppState(`drive_mod_${file.id}`);
+  return knownMod !== file.modifiedTime;
 }
 
-function mapDocToSession(id: string, data: Record<string, unknown>): InspectionSessionRecord {
+async function rememberDriveFileModified(file: DriveFileMeta): Promise<void> {
+  if (file.modifiedTime) {
+    await setAppState(`drive_mod_${file.id}`, file.modifiedTime);
+  }
+}
+
+function normalizeSessionRecord(
+  data: Partial<InspectionSessionRecord>,
+  fallbackId = ''
+): InspectionSessionRecord {
   const originalIso = String(data.originalSubmittedAtIso || new Date().toISOString());
   return {
-    id,
+    id: String(data.id || fallbackId),
     inspectionDate: String(data.inspectionDate || ''),
     outletId: String(data.outletId || ''),
     outletName: String(data.outletName || ''),
@@ -112,7 +112,7 @@ function mapDocToSession(id: string, data: Record<string, unknown>): InspectionS
     supervisorEmail: String(data.supervisorEmail || ''),
     status: data.status === 'reopened' ? 'reopened' : 'locked',
     originalSubmittedAtIso: originalIso,
-    updatedAtIso: tsToIso(data.updatedAt, originalIso),
+    updatedAtIso: String(data.updatedAtIso || originalIso),
     checklistItems: Array.isArray(data.checklistItems) ? data.checklistItems : [],
     appliances: Array.isArray(data.appliances) ? data.appliances : [],
     containers: Array.isArray(data.containers) ? data.containers : [],
@@ -143,21 +143,11 @@ function mapDocToSession(id: string, data: Record<string, unknown>): InspectionS
 }
 
 export async function registerAdminWithPin(
-  uid: string,
-  email: string,
-  pin: string
+  _uid: string,
+  _email: string,
+  _pin: string
 ): Promise<void> {
-  if (pin !== MANAGEMENT_PIN || !navigator.onLine) return;
-  try {
-    await setDoc(doc(db, 'admins', uid), {
-      uid,
-      email,
-      createdAt: serverTimestamp(),
-      authPin: MANAGEMENT_PIN,
-    });
-  } catch (err) {
-    console.warn('Could not register admin record in Firestore:', err);
-  }
+  // No Firestore admin doc needed; Management Portal verifies Google Sign-In + Management PIN directly.
 }
 
 function mergeOutlets(remoteOutlets: Outlet[]): Outlet[] {
@@ -178,36 +168,24 @@ export function subscribeOutlets(onUpdate: (outlets: Outlet[]) => void): () => v
     if (!active) return;
     onUpdate(mergeOutlets(cached));
 
-    if (!navigator.onLine) return;
-    if (cached.length > 0 && (await isCacheFresh('outlets_fetched_at'))) {
+    if (!navigator.onLine || !hasDriveAccess()) return;
+    if (
+      cached.length > 0 &&
+      (await isCacheFresh('outlets_fetched_at', CONFIG_CACHE_TTL_MS))
+    ) {
       return;
     }
 
     try {
-      const q = query(collection(db, 'outlets'), where('number', '>=', 1), limit(50));
-      const snap = await getDocs(q);
+      const remote = await readDriveJsonByName<{ outlets?: Outlet[] }>('outlets.json');
       if (!active) return;
-      const remote: Outlet[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          number: Number(data.number || 99),
-          name: String(data.name || d.id),
-          shortName: String(data.shortName || data.name || d.id),
-          isDefault: Boolean(data.isDefault),
-          createdBy: String(data.createdBy || 'System'),
-          createdAtIso: tsToIso(data.createdAt, new Date().toISOString()),
-        };
-      });
-      const merged = mergeOutlets(remote);
+      const merged = mergeOutlets(remote?.data?.outlets || []);
       await saveCachedOutlets(merged);
       await markCacheFresh('outlets_fetched_at');
       onUpdate(merged);
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not refresh outlets from cloud; using cached outlets:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not refresh outlets from Google Drive; using cached outlets:', error);
       }
     }
   });
@@ -221,7 +199,7 @@ export async function addCustomOutlet(
   shortNameInput: string,
   existingOutlets: Outlet[],
   createdBy: string,
-  useManagementPin: boolean
+  _useManagementPin: boolean
 ): Promise<Outlet> {
   const trimmed = shortNameInput.trim().replace(/\s+/g, ' ');
   const nextNumber =
@@ -242,34 +220,15 @@ export async function addCustomOutlet(
     createdAtIso: new Date().toISOString(),
   };
 
-  // Cache locally immediately
-  await saveCachedOutlets([...existingOutlets, outlet]);
+  const merged = mergeOutlets([...existingOutlets, outlet]);
+  await saveCachedOutlets(merged);
   await markCacheFresh('outlets_fetched_at');
 
-  if (navigator.onLine) {
-    const path = `outlets/${id}`;
-    try {
-      const payload: Record<string, unknown> = {
-        id: outlet.id,
-        number: outlet.number,
-        name: outlet.name,
-        shortName: outlet.shortName,
-        isDefault: false,
-        createdBy: outlet.createdBy,
-        createdAt: serverTimestamp(),
-      };
-      if (useManagementPin || !auth.currentUser) {
-        payload.authPin = MANAGEMENT_PIN;
-      }
-      await setDoc(doc(db, 'outlets', id), payload);
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return outlet;
-      }
-      if (isTransientOfflineError(error)) return outlet;
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+  if (navigator.onLine && hasDriveAccess()) {
+    await upsertDriveJsonFile('outlets.json', {
+      updatedAtIso: new Date().toISOString(),
+      outlets: merged,
+    });
   }
 
   return outlet;
@@ -287,32 +246,30 @@ export function subscribeChecklistConfig(
     if (!active) return;
     onUpdate(cached && cached.length > 0 ? cached : defaults);
 
-    if (!navigator.onLine) return;
-    if (cached && cached.length > 0 && (await isCacheFresh(`config_${configId}_at`))) {
+    if (!navigator.onLine || !hasDriveAccess()) return;
+    if (
+      cached &&
+      cached.length > 0 &&
+      (await isCacheFresh(`config_${configId}_at`, CONFIG_CACHE_TTL_MS))
+    ) {
       return;
     }
 
     try {
-      const snap = await getDoc(doc(db, 'checklist_configs', configId));
+      const remote = await readDriveJsonByName<{ items?: ConfigListItem[] }>(
+        `config__${configId}.json`
+      );
       if (!active) return;
-      if (snap.exists()) {
-        const data = snap.data();
-        const items = Array.isArray(data.items)
-          ? (data.items as ConfigListItem[])
-          : defaults;
-        if (items.length > 0) {
-          await saveCachedConfig(configId, items);
-          await markCacheFresh(`config_${configId}_at`);
-          onUpdate(items);
-          return;
-        }
+      if (remote?.data?.items && Array.isArray(remote.data.items) && remote.data.items.length > 0) {
+        await saveCachedConfig(configId, remote.data.items);
+        await markCacheFresh(`config_${configId}_at`);
+        onUpdate(remote.data.items);
+        return;
       }
       await markCacheFresh(`config_${configId}_at`);
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn(`Could not refresh ${configId} config; using cached list:`, error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn(`Could not refresh ${configId} config from Google Drive:`, error);
       }
     }
   });
@@ -326,36 +283,24 @@ export async function saveChecklistConfig(
   configId: 'appliances' | 'containers',
   items: ConfigListItem[],
   updatedBy: string,
-  useManagementPin: boolean
+  _useManagementPin: boolean
 ): Promise<void> {
-  await saveCachedConfig(configId, items);
+  const cleanItems = items.map((it) => ({
+    id: it.id,
+    name: it.name,
+    isDefault: Boolean(it.isDefault),
+  }));
+  await saveCachedConfig(configId, cleanItems);
   await markCacheFresh(`config_${configId}_at`);
-  if (!navigator.onLine) return;
 
-  const path = `checklist_configs/${configId}`;
-  try {
-    const payload: Record<string, unknown> = {
-      id: configId,
-      items: items.map((it) => ({
-        id: it.id,
-        name: it.name,
-        isDefault: Boolean(it.isDefault),
-      })),
-      updatedBy: updatedBy || 'Supervisor',
-      updatedAt: serverTimestamp(),
-    };
-    if (useManagementPin || !auth.currentUser) {
-      payload.authPin = MANAGEMENT_PIN;
-    }
-    await setDoc(doc(db, 'checklist_configs', configId), payload);
-  } catch (error) {
-    if (isQuotaExceededError(error)) {
-      reportQuotaExceeded(true);
-      return;
-    }
-    if (isTransientOfflineError(error)) return;
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  if (!navigator.onLine || !hasDriveAccess()) return;
+
+  await upsertDriveJsonFile(`config__${configId}.json`, {
+    id: configId,
+    items: cleanItems,
+    updatedBy: updatedBy || 'Supervisor',
+    updatedAtIso: new Date().toISOString(),
+  });
 }
 
 export function subscribeOpenIssues(
@@ -368,18 +313,26 @@ export function subscribeOpenIssues(
     if (!active) return;
     if (cached) onUpdate(cached);
 
-    if (!navigator.onLine) return;
+    if (!navigator.onLine || !hasDriveAccess()) return;
+    const cacheKey = `open_issues_${outletId}_at`;
+    if (await isCacheFresh(cacheKey, OPERATIONAL_CACHE_TTL_MS)) {
+      return;
+    }
+
     try {
-      const snap = await getDoc(doc(db, 'outlet_open_issues', outletId));
+      const remote = await readDriveJsonByName<OutletOpenIssues>(
+        openIssuesDriveFileName(outletId)
+      );
       if (!active) return;
-      if (!snap.exists()) {
+      await markCacheFresh(cacheKey);
+      if (!remote) {
         if (!cached) onUpdate(null);
         return;
       }
-      const data = snap.data();
+      const data = remote.data;
       const parsed: OutletOpenIssues = {
         outletId,
-        updatedAtIso: tsToIso(data.updatedAt, new Date().toISOString()),
+        updatedAtIso: String(data.updatedAtIso || new Date().toISOString()),
         openChecklistItems: Array.isArray(data.openChecklistItems)
           ? data.openChecklistItems
           : [],
@@ -393,10 +346,8 @@ export function subscribeOpenIssues(
       await saveCachedOpenIssues(parsed);
       onUpdate(parsed);
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not fetch outlet open issues; using cached reminders:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not fetch outlet open issues from Google Drive:', error);
       }
     }
   });
@@ -477,21 +428,18 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
   };
 
   await saveCachedOpenIssues(nextIssues);
+  await markCacheFresh(`open_issues_${session.outletId}_at`);
+  await invalidateCacheKey('admin_open_issues_at');
 
-  if (navigator.onLine && auth.currentUser) {
+  if (navigator.onLine && hasDriveAccess()) {
     try {
-      await setDoc(doc(db, 'outlet_open_issues', session.outletId), {
-        outletId: nextIssues.outletId,
-        updatedAt: serverTimestamp(),
-        openChecklistItems: nextIssues.openChecklistItems,
-        openAppliances: nextIssues.openAppliances,
-        openContainers: nextIssues.openContainers,
+      await upsertDriveJsonFile(openIssuesDriveFileName(session.outletId), nextIssues, {
+        kind: 'open_issues',
+        outletId: session.outletId,
       });
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not sync outlet open issues to Firestore:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not sync outlet open issues to Google Drive:', error);
       }
     }
   }
@@ -502,31 +450,45 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
   const appMap = new Map<string, OutletOpenIssues['openAppliances'][number]>();
   const contMap = new Map<string, OutletOpenIssues['openContainers'][number]>();
 
-  let outletSessions: InspectionSessionRecord[] = [];
-  if (navigator.onLine && auth.currentUser) {
+  const recentCutoff = getCutoffDateString(8);
+  let outletSessions: InspectionSessionRecord[] = (
+    await getAllLocalSessionsByOutlet(outletId)
+  ).filter((s) => s.inspectionDate >= recentCutoff);
+
+  if (navigator.onLine && hasDriveAccess()) {
     try {
-      const recentCutoff = getCutoffDateString(14);
-      const snap = await getDocs(
-        query(
-          collection(db, 'inspection_sessions'),
-          where('outletId', '==', outletId),
-          limit(40)
-        )
+      const files = await listDriveFiles({
+        namePrefix: 'session__',
+        nameContains: `__${outletId}__`,
+        pageSize: 16,
+      });
+      const localMap = new Map(outletSessions.map((s) => [s.id, s]));
+      for (const file of files) {
+        const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
+        const hasLocal = localMap.has(expectedId);
+        if (await shouldDownloadDriveFile(file, hasLocal)) {
+          const remote = await readDriveJsonFile<Partial<InspectionSessionRecord>>(file.id);
+          const norm = normalizeSessionRecord(remote, expectedId);
+          await saveLocalSession(norm);
+          await rememberDriveFileModified(file);
+          localMap.set(norm.id, norm);
+        }
+      }
+      outletSessions = Array.from(localMap.values()).filter(
+        (s) => s.inspectionDate >= recentCutoff
       );
-      outletSessions = snap.docs
-        .map((d) => mapDocToSession(d.id, d.data()))
-        .filter((s) => s.inspectionDate >= recentCutoff)
-        .sort(
-          (a, b) =>
-            a.inspectionDate.localeCompare(b.inspectionDate) ||
-            (a.batchType === 'morning' ? 0 : 1) - (b.batchType === 'morning' ? 0 : 1)
-        );
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not refresh outlet sessions while recomputing issues:', error);
       }
     }
   }
+
+  outletSessions.sort(
+    (a, b) =>
+      a.inspectionDate.localeCompare(b.inspectionDate) ||
+      (a.batchType === 'morning' ? 0 : 1) - (b.batchType === 'morning' ? 0 : 1)
+  );
 
   for (const s of outletSessions) {
     applySessionToIssueMaps(s, checklistMap, appMap, contMap);
@@ -541,21 +503,18 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
   };
 
   await saveCachedOpenIssues(nextIssues);
+  await markCacheFresh(`open_issues_${outletId}_at`);
+  await invalidateCacheKey('admin_open_issues_at');
 
-  if (navigator.onLine && auth.currentUser) {
+  if (navigator.onLine && hasDriveAccess()) {
     try {
-      await setDoc(doc(db, 'outlet_open_issues', outletId), {
-        outletId: nextIssues.outletId,
-        updatedAt: serverTimestamp(),
-        openChecklistItems: nextIssues.openChecklistItems,
-        openAppliances: nextIssues.openAppliances,
-        openContainers: nextIssues.openContainers,
+      await upsertDriveJsonFile(openIssuesDriveFileName(outletId), nextIssues, {
+        kind: 'open_issues',
+        outletId,
       });
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not update recomputed open issues:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not update recomputed open issues on Google Drive:', error);
       }
     }
   }
@@ -568,20 +527,22 @@ export async function checkExistingSessionStatus(
   if (local) {
     return local.status;
   }
-  if (!navigator.onLine) return 'none';
+  if (!navigator.onLine || !hasDriveAccess()) return 'none';
+  const cacheKey = `session_check_${sessionId}_at`;
+  if (await isCacheFresh(cacheKey, OPERATIONAL_CACHE_TTL_MS)) {
+    return 'none';
+  }
   try {
-    const snap = await getDoc(doc(db, 'inspection_sessions', sessionId));
-    if (!snap.exists()) return 'none';
-    const data = snap.data();
-    return data.status === 'reopened' ? 'reopened' : 'locked';
-  } catch (error) {
-    if (isQuotaExceededError(error)) {
-      reportQuotaExceeded(true);
-      return 'none';
-    }
-    if (isTransientOfflineError(error)) {
-      return 'none';
-    }
+    const remote = await readDriveJsonByName<Partial<InspectionSessionRecord>>(
+      sessionDriveFileName(sessionId)
+    );
+    await markCacheFresh(cacheKey);
+    if (!remote) return 'none';
+    const session = normalizeSessionRecord(remote.data, sessionId);
+    await saveLocalSession(session);
+    await rememberDriveFileModified(remote.file);
+    return session.status;
+  } catch {
     return 'none';
   }
 }
@@ -603,7 +564,7 @@ function cleanPhotoEvidences(list?: PhotoEvidence[], legacyThumb?: string): Phot
   return arr;
 }
 
-function cleanSessionArrays(session: InspectionSessionRecord) {
+function cleanSessionPayload(session: InspectionSessionRecord): InspectionSessionRecord {
   const cleanChecklist = session.checklistItems.map((it) => {
     const evidences = cleanPhotoEvidences(it.photoEvidences, it.photoThumbnail);
     return {
@@ -662,107 +623,32 @@ function cleanSessionArrays(session: InspectionSessionRecord) {
   }));
 
   return {
-    cleanChecklist,
-    cleanAppliances,
-    cleanContainers,
-    cleanAbsentStaff,
-    cleanEditHistory,
+    ...session,
+    status: 'locked',
+    supervisorApproved: true,
+    checklistItems: cleanChecklist,
+    appliances: cleanAppliances,
+    containers: cleanContainers,
+    absentStaff: cleanAbsentStaff,
+    editHistory: cleanEditHistory,
+    reopenHistory: session.reopenHistory || [],
+    syncStatus: 'synced',
   };
 }
 
-async function writeSessionToFirestore(
-  session: InspectionSessionRecord,
-  options?: { asAdminEdit?: boolean }
-): Promise<void> {
-  const path = `inspection_sessions/${session.id}`;
-  const docRef = doc(db, 'inspection_sessions', session.id);
-  const {
-    cleanChecklist,
-    cleanAppliances,
-    cleanContainers,
-    cleanAbsentStaff,
-    cleanEditHistory,
-  } = cleanSessionArrays(session);
-
-  try {
-    const existingSnap = await getDoc(docRef);
-    if (existingSnap.exists()) {
-      const existingData = existingSnap.data();
-      if (options?.asAdminEdit) {
-        await updateDoc(docRef, {
-          status: 'locked',
-          updatedAt: serverTimestamp(),
-          checklistItems: cleanChecklist,
-          appliances: cleanAppliances,
-          containers: cleanContainers,
-          absentStaff: cleanAbsentStaff,
-          summary: session.summary,
-          editHistory: cleanEditHistory,
-          editPin: MANAGEMENT_PIN,
-        });
-      } else if (existingData.status === 'reopened') {
-        await updateDoc(docRef, {
-          status: 'locked',
-          updatedAt: serverTimestamp(),
-          checklistItems: cleanChecklist,
-          appliances: cleanAppliances,
-          containers: cleanContainers,
-          absentStaff: cleanAbsentStaff,
-          selfiePhoto: session.selfiePhoto,
-          selfieCapturedAt: session.selfieCapturedAt,
-          supervisorApproved: true,
-          summary: session.summary,
-          supervisorName: session.supervisorName,
-          supervisorEmail: session.supervisorEmail,
-          editHistory: cleanEditHistory,
-          reopenPin: deleteField(),
-        });
-      } else {
-        // Supervisor edit of their own locked report
-        await updateDoc(docRef, {
-          updatedAt: serverTimestamp(),
-          checklistItems: cleanChecklist,
-          appliances: cleanAppliances,
-          containers: cleanContainers,
-          absentStaff: cleanAbsentStaff,
-          selfiePhoto: session.selfiePhoto,
-          selfieCapturedAt: session.selfieCapturedAt,
-          supervisorApproved: true,
-          summary: session.summary,
-          supervisorName: session.supervisorName,
-          supervisorEmail: session.supervisorEmail,
-          editHistory: cleanEditHistory,
-        });
-      }
-    } else {
-      await setDoc(docRef, {
-        id: session.id,
-        inspectionDate: session.inspectionDate,
-        outletId: session.outletId,
-        outletName: session.outletName,
-        batchType: session.batchType,
-        supervisorUid: session.supervisorUid,
-        supervisorName: session.supervisorName,
-        supervisorEmail: session.supervisorEmail,
-        status: 'locked',
-        submittedAt: serverTimestamp(),
-        originalSubmittedAtIso: session.originalSubmittedAtIso,
-        updatedAt: serverTimestamp(),
-        checklistItems: cleanChecklist,
-        appliances: cleanAppliances,
-        containers: cleanContainers,
-        absentStaff: cleanAbsentStaff,
-        selfiePhoto: session.selfiePhoto,
-        selfieCapturedAt: session.selfieCapturedAt,
-        supervisorApproved: true,
-        summary: session.summary,
-        reopenHistory: session.reopenHistory || [],
-        editHistory: cleanEditHistory,
-      });
+async function writeSessionToDrive(session: InspectionSessionRecord): Promise<void> {
+  const payload = cleanSessionPayload(session);
+  const file = await upsertDriveJsonFile(
+    sessionDriveFileName(session.id),
+    payload,
+    {
+      kind: 'inspection_session',
+      inspectionDate: payload.inspectionDate,
+      outletId: payload.outletId,
+      supervisorUid: payload.supervisorUid,
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  );
+  await rememberDriveFileModified(file);
 }
 
 export async function submitInspectionSession(
@@ -772,28 +658,33 @@ export async function submitInspectionSession(
     throw new Error('Supervisor selfie image is mandatory before submitting the report.');
   }
 
+  const canSyncCloud = navigator.onLine && Boolean(auth.currentUser) && hasDriveAccess();
   const lockedRecord: InspectionSessionRecord = {
     ...session,
     status: 'locked',
     absentStaff: session.absentStaff || [],
     editHistory: session.editHistory || [],
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalSession(lockedRecord);
   await deleteDraft(session.id);
+  await invalidateCachePrefix(`admin_date_${lockedRecord.inspectionDate}_`);
+  await invalidateCachePrefix(`sup_sessions_${lockedRecord.supervisorUid}_${lockedRecord.outletId}_`);
+  await invalidateCacheKey(`session_check_${lockedRecord.id}_at`);
 
-  if (navigator.onLine && auth.currentUser) {
+  if (canSyncCloud) {
     try {
-      await writeSessionToFirestore(lockedRecord);
+      await writeSessionToDrive(lockedRecord);
       await syncOutletOpenIssues(lockedRecord);
       await saveLocalSession({ ...lockedRecord, syncStatus: 'synced' });
       await removeQueuedSyncItem(lockedRecord.id);
       return { synced: true };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('Missing or insufficient permissions')) {
-        throw err;
+      if (isDriveAuthError(err) || isTransientOfflineError(err)) {
+        await queueSessionForSync({ ...lockedRecord, syncStatus: 'pending_sync' });
+        await saveLocalSession({ ...lockedRecord, syncStatus: 'pending_sync' });
+        return { synced: false };
       }
       await queueSessionForSync({ ...lockedRecord, syncStatus: 'pending_sync' });
       await saveLocalSession({ ...lockedRecord, syncStatus: 'pending_sync' });
@@ -857,6 +748,7 @@ export async function editSubmittedSession(params: {
     changesSummary,
   };
 
+  const canSyncCloud = navigator.onLine && Boolean(auth.currentUser) && hasDriveAccess();
   const updatedSession: InspectionSessionRecord = {
     ...previousSession,
     status: 'locked',
@@ -874,26 +766,23 @@ export async function editSubmittedSession(params: {
       nextContainers
     ),
     editHistory: [...(previousSession.editHistory || []), historyEntry],
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalSession(updatedSession);
   await deleteDraft(updatedSession.id);
+  await invalidateCachePrefix(`admin_date_${updatedSession.inspectionDate}_`);
+  await invalidateCachePrefix(`sup_sessions_${updatedSession.supervisorUid}_${updatedSession.outletId}_`);
+  await invalidateCacheKey(`session_check_${updatedSession.id}_at`);
 
-  if (navigator.onLine && auth.currentUser) {
+  if (canSyncCloud) {
     try {
-      await writeSessionToFirestore(updatedSession, {
-        asAdminEdit: editedByRole === 'admin',
-      });
+      await writeSessionToDrive(updatedSession);
       await recomputeOutletOpenIssues(updatedSession.outletId);
       await saveLocalSession({ ...updatedSession, syncStatus: 'synced' });
       await removeQueuedSyncItem(updatedSession.id);
       return { session: { ...updatedSession, syncStatus: 'synced' }, synced: true };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('Missing or insufficient permissions')) {
-        throw err;
-      }
+    } catch {
       await queueSessionForSync({ ...updatedSession, syncStatus: 'pending_sync' });
       await saveLocalSession({ ...updatedSession, syncStatus: 'pending_sync' });
       return {
@@ -911,38 +800,136 @@ export async function editSubmittedSession(params: {
 export async function deleteSubmittedSession(
   session: InspectionSessionRecord
 ): Promise<void> {
-  const path = `inspection_sessions/${session.id}`;
   await deleteLocalSession(session.id);
   await deleteDraft(session.id);
   await removeQueuedSyncItem(session.id);
+  await invalidateCachePrefix(`admin_date_${session.inspectionDate}_`);
+  await invalidateCachePrefix(`sup_sessions_${session.supervisorUid}_${session.outletId}_`);
+  await invalidateCacheKey(`session_check_${session.id}_at`);
 
-  if (navigator.onLine && auth.currentUser) {
-    try {
-      await deleteDoc(doc(db, 'inspection_sessions', session.id));
-      await recomputeOutletOpenIssues(session.outletId);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+  if (navigator.onLine && hasDriveAccess()) {
+    await deleteDriveFileByName(sessionDriveFileName(session.id));
+    await recomputeOutletOpenIssues(session.outletId);
   }
 }
 
 export async function drainPendingSyncQueue(): Promise<number> {
-  if (!navigator.onLine || !auth.currentUser) return 0;
+  if (!navigator.onLine || !auth.currentUser || !hasDriveAccess()) return 0;
   const queued = await getQueuedSyncItems();
   let syncedCount = 0;
   for (const item of queued) {
+    if (!hasDriveAccess()) break;
     if (item.session.supervisorUid !== auth.currentUser.uid) continue;
     try {
-      await writeSessionToFirestore(item.session);
+      await writeSessionToDrive(item.session);
       await syncOutletOpenIssues(item.session);
       await saveLocalSession({ ...item.session, syncStatus: 'synced' });
       await removeQueuedSyncItem(item.id);
+      await invalidateCachePrefix(`admin_date_${item.session.inspectionDate}_`);
       syncedCount++;
     } catch (err) {
-      console.error('Failed to drain sync item:', item.id, err);
+      if (isDriveAuthError(err)) break;
+      console.error('Failed to drain sync item to Google Drive:', item.id, err);
     }
   }
   return syncedCount;
+}
+
+export interface PaginatedSessionsResult {
+  items: InspectionSessionRecord[];
+  nextPageToken: string | null;
+}
+
+export async function loadSupervisorOutletSessionsPage(params: {
+  supervisorUid: string;
+  outletId: string;
+  dateFilter?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedSessionsResult> {
+  const {
+    supervisorUid,
+    outletId,
+    dateFilter,
+    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageToken = null,
+    forceRefresh = false,
+  } = params;
+
+  const cleanDate = dateFilter?.trim() || '';
+  let localRows = await getScopedSupervisorSessions(supervisorUid, outletId);
+  if (cleanDate) {
+    localRows = localRows.filter((s) => s.inspectionDate === cleanDate);
+  }
+
+  if (!navigator.onLine || !hasDriveAccess()) {
+    return { items: localRows, nextPageToken: null };
+  }
+
+  const cacheKey = `sup_sessions_${supervisorUid}_${outletId}_${cleanDate || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  if (
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, OPERATIONAL_CACHE_TTL_MS))
+  ) {
+    return { items: localRows, nextPageToken: null };
+  }
+
+  try {
+    const { files, nextPageToken } = await listDriveFilesPaginated({
+      namePrefix: cleanDate ? `session__${cleanDate}__` : 'session__',
+      nameContains: `__${outletId}__`,
+      pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
+      pageToken,
+    });
+
+    const merged = new Map<string, InspectionSessionRecord>();
+    for (const s of localRows) {
+      merged.set(s.id, s);
+    }
+
+    for (const file of files) {
+      const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
+      const existing = merged.get(expectedId);
+      if (existing?.syncStatus === 'pending_sync') continue;
+
+      if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+        const remote = await readDriveJsonFile<Partial<InspectionSessionRecord>>(file.id);
+        const norm = normalizeSessionRecord(remote, expectedId);
+        await saveLocalSession(norm);
+        await rememberDriveFileModified(file);
+        merged.set(norm.id, norm);
+      }
+    }
+
+    if (!pageToken) {
+      await markCacheFresh(cacheKey);
+      await setAppState(`${cacheKey}_synced`, '1');
+    }
+
+    const filtered = Array.from(merged.values())
+      .filter(
+        (s) =>
+          s.outletId === outletId &&
+          s.supervisorUid === supervisorUid &&
+          (!cleanDate || s.inspectionDate === cleanDate)
+      )
+      .sort(
+        (a, b) =>
+          b.inspectionDate.localeCompare(a.inspectionDate) ||
+          b.batchType.localeCompare(a.batchType)
+      );
+
+    return { items: filtered, nextPageToken };
+  } catch (error) {
+    if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+      console.warn('Supervisor session sync from Google Drive fell back to local cache:', error);
+    }
+    return { items: localRows, nextPageToken: null };
+  }
 }
 
 export function subscribeSupervisorOutletSessions(
@@ -950,111 +937,158 @@ export function subscribeSupervisorOutletSessions(
   outletId: string,
   onUpdate: (sessions: InspectionSessionRecord[]) => void
 ): () => void {
-  let localCache: InspectionSessionRecord[] = [];
-  let remoteCache: InspectionSessionRecord[] = [];
-  let hasRemoteSnapshot = false;
+  let active = true;
 
-  const emitMerged = () => {
-    const map = new Map<string, InspectionSessionRecord>();
-    for (const s of localCache) {
-      if (s.supervisorUid === supervisorUid && s.outletId === outletId) {
-        if (!hasRemoteSnapshot || s.syncStatus === 'pending_sync') {
-          map.set(s.id, s);
-        }
-      }
+  const loadAndSync = async () => {
+    const localRows = await getScopedSupervisorSessions(supervisorUid, outletId);
+    if (!active) return;
+    onUpdate(localRows);
+
+    const { items } = await loadSupervisorOutletSessionsPage({
+      supervisorUid,
+      outletId,
+      pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    });
+    if (active) {
+      onUpdate(items);
     }
-    for (const s of remoteCache) {
-      const prev = map.get(s.id);
-      if (prev && prev.syncStatus === 'pending_sync') continue;
-      map.set(s.id, s);
-    }
-    const sorted = Array.from(map.values()).sort((a, b) =>
-      b.inspectionDate.localeCompare(a.inspectionDate) ||
-      b.batchType.localeCompare(a.batchType)
-    );
-    onUpdate(sorted);
   };
 
-  getScopedSupervisorSessions(supervisorUid, outletId).then((rows) => {
-    localCache = rows;
-    emitMerged();
-  });
+  loadAndSync();
 
-  const q = query(
-    collection(db, 'inspection_sessions'),
-    where('supervisorUid', '==', supervisorUid),
-    limit(14)
-  );
+  return () => {
+    active = false;
+  };
+}
 
-  return onSnapshot(
-    q,
-    (snap) => {
-      hasRemoteSnapshot = true;
-      const allSupSessions = snap.docs.map((d) => mapDocToSession(d.id, d.data()));
-      remoteCache = allSupSessions.filter((s) => s.outletId === outletId);
-      for (const s of remoteCache) {
-        saveLocalSession(s);
-      }
-      emitMerged();
-    },
-    (error) => {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        emitMerged();
-        return;
-      }
-      if (isTransientOfflineError(error)) {
-        emitMerged();
-        return;
-      }
-      console.warn('Supervisor session listener fell back to local cache:', error);
-      emitMerged();
+export async function loadAdminSessionsPage(params: {
+  inspectionDate: string;
+  outletId?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedSessionsResult> {
+  const {
+    inspectionDate,
+    outletId,
+    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageToken = null,
+    forceRefresh = false,
+  } = params;
+
+  const cleanOutlet = outletId && outletId !== 'all' ? outletId : '';
+  let localRows = await getLocalSessionsByDate(inspectionDate);
+  if (cleanOutlet) {
+    localRows = localRows.filter((s) => s.outletId === cleanOutlet);
+  }
+
+  if (!navigator.onLine || !hasDriveAccess()) {
+    return { items: localRows, nextPageToken: null };
+  }
+
+  const today = getTodayDateString();
+  const ttl =
+    inspectionDate < today ? ADMIN_PAST_DATE_TTL_MS : OPERATIONAL_CACHE_TTL_MS;
+  const cacheKey = `admin_date_${inspectionDate}_${cleanOutlet || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+
+  if (
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, ttl))
+  ) {
+    return { items: localRows, nextPageToken: null };
+  }
+
+  try {
+    const { files, nextPageToken } = await listDriveFilesPaginated({
+      namePrefix: `session__${inspectionDate}__`,
+      nameContains: cleanOutlet ? `__${cleanOutlet}__` : undefined,
+      pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
+      pageToken,
+    });
+
+    const merged = new Map<string, InspectionSessionRecord>();
+    for (const row of localRows) {
+      merged.set(row.id, row);
     }
-  );
+
+    for (const file of files) {
+      const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
+      const existing = merged.get(expectedId);
+      if (existing?.syncStatus === 'pending_sync') continue;
+
+      if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+        const remote = await readDriveJsonFile<Partial<InspectionSessionRecord>>(file.id);
+        const norm = normalizeSessionRecord(remote, expectedId);
+        await saveLocalSession(norm);
+        await rememberDriveFileModified(file);
+        merged.set(norm.id, norm);
+      }
+    }
+
+    if (!pageToken) {
+      await markCacheFresh(cacheKey);
+      await setAppState(`${cacheKey}_synced`, '1');
+    }
+
+    const filtered = Array.from(merged.values()).filter(
+      (s) =>
+        s.inspectionDate === inspectionDate &&
+        (!cleanOutlet || s.outletId === cleanOutlet)
+    );
+    return { items: filtered, nextPageToken };
+  } catch (error) {
+    if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+      console.warn('Admin sessions Drive fetch fell back to local cache:', error);
+    }
+    return { items: localRows, nextPageToken: null };
+  }
+}
+
+export async function refreshAdminSessionsByDate(
+  inspectionDate: string,
+  forceRefresh = false,
+  outletId?: string
+): Promise<InspectionSessionRecord[]> {
+  const { items } = await loadAdminSessionsPage({
+    inspectionDate,
+    outletId,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    forceRefresh,
+  });
+  return items;
 }
 
 export function subscribeAdminSessionsByDate(
   inspectionDate: string,
-  onUpdate: (sessions: InspectionSessionRecord[]) => void
+  onUpdate: (sessions: InspectionSessionRecord[]) => void,
+  outletId?: string
 ): () => void {
-  let hasRemoteSnapshot = false;
+  let active = true;
+  const cleanOutlet = outletId && outletId !== 'all' ? outletId : '';
 
-  getLocalSessionsByDate(inspectionDate).then((cached) => {
-    if (!hasRemoteSnapshot && cached.length > 0) {
-      onUpdate(cached);
+  getLocalSessionsByDate(inspectionDate).then(async (cached) => {
+    if (!active) return;
+    const filteredCached = cleanOutlet
+      ? cached.filter((s) => s.outletId === cleanOutlet)
+      : cached;
+    onUpdate(filteredCached);
+    if (!navigator.onLine || !hasDriveAccess()) return;
+    const updated = await refreshAdminSessionsByDate(
+      inspectionDate,
+      false,
+      cleanOutlet || undefined
+    );
+    if (active) {
+      onUpdate(updated);
     }
   });
 
-  const q = query(
-    collection(db, 'inspection_sessions'),
-    where('inspectionDate', '==', inspectionDate),
-    limit(100)
-  );
-
-  return onSnapshot(
-    q,
-    (snap) => {
-      hasRemoteSnapshot = true;
-      const list = snap.docs.map((d) => mapDocToSession(d.id, d.data()));
-      for (const s of list) {
-        saveLocalSession(s);
-      }
-      onUpdate(list);
-    },
-    (error) => {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        getLocalSessionsByDate(inspectionDate).then(onUpdate);
-        return;
-      }
-      if (isTransientOfflineError(error)) {
-        getLocalSessionsByDate(inspectionDate).then(onUpdate);
-        return;
-      }
-      console.warn('Admin sessions listener fell back to local cache:', error);
-      getLocalSessionsByDate(inspectionDate).then(onUpdate);
-    }
-  );
+  return () => {
+    active = false;
+  };
 }
 
 export async function reopenLockedSession(
@@ -1079,22 +1113,33 @@ export async function reopenLockedSession(
   };
 
   const nextHistory = [...(session.reopenHistory || []), reopenEntry];
-  const path = `inspection_sessions/${session.id}`;
+  const updated: InspectionSessionRecord = {
+    ...session,
+    status: 'reopened',
+    reopenHistory: nextHistory,
+    updatedAtIso: reopenEntry.reopenedAtIso,
+    syncStatus: navigator.onLine && hasDriveAccess() ? 'synced' : 'pending_sync',
+  };
 
-  try {
-    await updateDoc(doc(db, 'inspection_sessions', session.id), {
-      status: 'reopened',
-      reopenHistory: nextHistory,
-      updatedAt: serverTimestamp(),
-      reopenPin: MANAGEMENT_PIN,
-    });
-    await saveLocalSession({
-      ...session,
-      status: 'reopened',
-      reopenHistory: nextHistory,
-      updatedAtIso: reopenEntry.reopenedAtIso,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  await invalidateCachePrefix(`admin_date_${session.inspectionDate}_`);
+  await invalidateCachePrefix(`sup_sessions_${session.supervisorUid}_${session.outletId}_`);
+  await invalidateCacheKey(`session_check_${session.id}_at`);
+  await saveLocalSession(updated);
+
+  if (navigator.onLine && hasDriveAccess()) {
+    try {
+      const file = await upsertDriveJsonFile(sessionDriveFileName(session.id), updated, {
+        kind: 'inspection_session',
+        inspectionDate: updated.inspectionDate,
+        outletId: updated.outletId,
+        supervisorUid: updated.supervisorUid,
+      });
+      await rememberDriveFileModified(file);
+    } catch {
+      await saveLocalSession({ ...updated, syncStatus: 'pending_sync' });
+      await queueSessionForSync({ ...updated, syncStatus: 'pending_sync' });
+    }
+  } else {
+    await queueSessionForSync({ ...updated, syncStatus: 'pending_sync' });
   }
 }

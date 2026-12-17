@@ -10,6 +10,7 @@ import {
   WorkAssignmentPriority,
 } from '../types/audit';
 import { getTodayDateString } from '../utils/imageCompress';
+import { ConfirmActionModal } from './ConfirmActionModal';
 
 interface AssignWorkModalProps {
   outlets: Outlet[];
@@ -44,6 +45,7 @@ export const AssignWorkModal: React.FC<AssignWorkModalProps> = ({
   const [dueDate, setDueDate] = useState<string>(getTodayDateString);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
 
   // Keep targetScopeId valid when switching portals
   useEffect(() => {
@@ -90,8 +92,13 @@ export const AssignWorkModal: React.FC<AssignWorkModalProps> = ({
     return outlets.find((o) => o.id === targetScopeId)?.name || targetScopeId;
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setError('');
+    setConfirmSaveOpen(true);
+  };
+
+  const executeCreateAssignment = async () => {
     setError('');
     setSaving(true);
     try {
@@ -108,8 +115,10 @@ export const AssignWorkModal: React.FC<AssignWorkModalProps> = ({
         dueDate,
         assignedByName,
       });
+      setConfirmSaveOpen(false);
       onCreated(created);
     } catch (err) {
+      setConfirmSaveOpen(false);
       setError(
         err instanceof Error ? err.message : 'Could not assign work task.'
       );
@@ -329,6 +338,16 @@ export const AssignWorkModal: React.FC<AssignWorkModalProps> = ({
           </button>
         </div>
       </form>
+      <ConfirmActionModal
+        open={confirmSaveOpen}
+        title="Save Work Assignment to Google Drive?"
+        description={`Assign "${title.trim()}" to ${assignedToName.trim()} (${assignedToDepartment.trim()}) for ${resolveScopeName()} (Due ${dueDate}). This creates a work assignment file in Google Drive.`}
+        confirmLabel="Assign & Save to Drive"
+        tone="danger"
+        busy={saving}
+        onConfirm={executeCreateAssignment}
+        onCancel={() => setConfirmSaveOpen(false)}
+      />
     </div>
   );
 };

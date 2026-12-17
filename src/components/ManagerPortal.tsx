@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { signInWithPopup, signOut, User } from 'firebase/auth';
+import { User } from 'firebase/auth';
 import {
   AlertCircle,
   ArrowLeft,
+  Calendar,
   CheckCircle2,
   ClipboardList,
+  HardDrive,
   KeyRound,
   LogOut,
   MessageSquareWarning,
@@ -16,12 +18,16 @@ import {
 } from 'lucide-react';
 import { PORTAL_LOGIN_CODE } from '../data/checklists';
 import { subscribeOpenIssues } from '../services/auditService';
-import { auth, googleProvider } from '../services/firebase';
+import {
+  signInWithGoogleAndDrive,
+  signOutGoogle,
+  subscribeDriveToken,
+} from '../services/firebase';
 import {
   createShopComplaint,
-  loadManagerResolutions,
-  loadOutletSessionsForManager,
-  loadShopComplaints,
+  loadManagerResolutionsPage,
+  loadOutletSessionsForManagerPage,
+  loadShopComplaintsPage,
   resolveOutletIssueAsWorkDone,
   resolveShopComplaint,
 } from '../services/managerService';
@@ -36,6 +42,8 @@ import {
 } from '../types/audit';
 import { formatReadableDate, formatTimestamp } from '../utils/imageCompress';
 import { AssignedTasksBanner } from './AssignedTasksBanner';
+import { ConfirmActionModal } from './ConfirmActionModal';
+import { GoogleSignInButton } from './GoogleSignInButton';
 import { MultiPhotoEvidenceEditor } from './MultiPhotoEvidenceEditor';
 
 interface ManagerPortalProps {
@@ -98,9 +106,14 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
   const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
 
   const [openIssues, setOpenIssues] = useState<OutletOpenIssues | null>(null);
+  const [dateFilter, setDateFilter] = useState<string>('');
   const [sessions, setSessions] = useState<InspectionSessionRecord[]>([]);
   const [resolutions, setResolutions] = useState<ManagerWorkResolution[]>([]);
   const [complaints, setComplaints] = useState<ShopComplaintRecord[]>([]);
+  const [resolutionsNextToken, setResolutionsNextToken] = useState<string | null>(null);
+  const [complaintsNextToken, setComplaintsNextToken] = useState<string | null>(null);
+  const [loadingMoreResolutions, setLoadingMoreResolutions] = useState(false);
+  const [loadingMoreComplaints, setLoadingMoreComplaints] = useState(false);
 
   // Active inline "Mark Work Done" editor for a failed issue
   const [resolvingKey, setResolvingKey] = useState<string | null>(null);
@@ -124,6 +137,18 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [toastMsg, setToastMsg] = useState('');
+  const [driveConnected, setDriveConnected] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    tone?: 'primary' | 'danger' | 'amber' | 'emerald';
+    run: () => Promise<void>;
+  } | null>(null);
+
+  useEffect(() => {
+    return subscribeDriveToken(setDriveConnected);
+  }, []);
 
   useEffect(() => {
     if (!firebaseUser) {
@@ -180,33 +205,99 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     return subscribeOpenIssues(selectedOutlet.id, setOpenIssues);
   }, [selectedOutlet?.id, firebaseUser, embeddedInAdmin, managerSession]);
 
-  const refreshOutletWorkspace = useCallback(async () => {
-    if (!selectedOutlet?.id || !firebaseUser || (!embeddedInAdmin && !managerSession)) {
-      return;
-    }
-    setLoading(true);
-    setErrorMsg('');
-    try {
-      const [loadedSessions, loadedResolutions, loadedComplaints] = await Promise.all([
-        loadOutletSessionsForManager(selectedOutlet.id),
-        loadManagerResolutions(selectedOutlet.id),
-        loadShopComplaints(selectedOutlet.id),
-      ]);
-      setSessions(loadedSessions);
-      setResolutions(loadedResolutions);
-      setComplaints(loadedComplaints);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Could not load shop audit data.'
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedOutlet?.id, firebaseUser, embeddedInAdmin, managerSession]);
+  const refreshOutletWorkspace = useCallback(
+    async (forceRefresh = false) => {
+      if (!selectedOutlet?.id || !firebaseUser || (!embeddedInAdmin && !managerSession)) {
+        return;
+      }
+      setLoading(true);
+      setErrorMsg('');
+      try {
+        const [sessionsPage, resolutionsPage, complaintsPage] = await Promise.all([
+          loadOutletSessionsForManagerPage({
+            outletId: selectedOutlet.id,
+            dateFilter,
+            pageSize: 50,
+            forceRefresh,
+          }),
+          loadManagerResolutionsPage({
+            outletId: selectedOutlet.id,
+            dateFilter,
+            pageSize: 50,
+            forceRefresh,
+          }),
+          loadShopComplaintsPage({
+            outletId: selectedOutlet.id,
+            dateFilter,
+            pageSize: 50,
+            forceRefresh,
+          }),
+        ]);
+        setSessions(sessionsPage.items);
+        setResolutions(resolutionsPage.items);
+        setResolutionsNextToken(resolutionsPage.nextPageToken);
+        setComplaints(complaintsPage.items);
+        setComplaintsNextToken(complaintsPage.nextPageToken);
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Could not load shop audit data.'
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [selectedOutlet?.id, dateFilter, firebaseUser, embeddedInAdmin, managerSession]
+  );
 
   useEffect(() => {
-    refreshOutletWorkspace();
-  }, [refreshOutletWorkspace]);
+    refreshOutletWorkspace(false);
+  }, [refreshOutletWorkspace, driveConnected]);
+
+  const handleLoadMoreResolutions = async () => {
+    if (!selectedOutlet?.id || !resolutionsNextToken || loadingMoreResolutions) return;
+    setLoadingMoreResolutions(true);
+    try {
+      const next = await loadManagerResolutionsPage({
+        outletId: selectedOutlet.id,
+        dateFilter,
+        pageSize: 50,
+        pageToken: resolutionsNextToken,
+      });
+      setResolutions((prev) => {
+        const map = new Map(prev.map((r) => [r.id, r]));
+        next.items.forEach((r) => map.set(r.id, r));
+        return Array.from(map.values()).sort((a, b) =>
+          b.resolvedAtIso.localeCompare(a.resolvedAtIso)
+        );
+      });
+      setResolutionsNextToken(next.nextPageToken);
+    } finally {
+      setLoadingMoreResolutions(false);
+    }
+  };
+
+  const handleLoadMoreComplaints = async () => {
+    if (!selectedOutlet?.id || !complaintsNextToken || loadingMoreComplaints) return;
+    setLoadingMoreComplaints(true);
+    try {
+      const next = await loadShopComplaintsPage({
+        outletId: selectedOutlet.id,
+        dateFilter,
+        pageSize: 50,
+        pageToken: complaintsNextToken,
+      });
+      setComplaints((prev) => {
+        const map = new Map(prev.map((c) => [c.id, c]));
+        next.items.forEach((c) => map.set(c.id, c));
+        return Array.from(map.values()).sort((a, b) =>
+          b.createdAtIso.localeCompare(a.createdAtIso)
+        );
+      });
+      setComplaintsNextToken(next.nextPageToken);
+    } finally {
+      setLoadingMoreComplaints(false);
+    }
+  };
 
   const handleGoogleSignIn = async () => {
     if (!selectedOutletId) {
@@ -217,7 +308,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     setErrorMsg('');
     setUnauthorizedDomain(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithGoogleAndDrive();
     } catch (err: unknown) {
       const fbErr = err as { code?: string; message?: string };
       if (fbErr?.code === 'auth/unauthorized-domain') {
@@ -453,7 +544,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     );
   }, [openIssues, sessions, resolutions, selectedOutlet?.id]);
 
-  const handleConfirmWorkDone = async (issue: PendingIssueCard) => {
+  const executeConfirmWorkDone = async (issue: PendingIssueCard) => {
     if (!selectedOutlet) return;
     setSaving(true);
     setErrorMsg('');
@@ -500,7 +591,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
       setResolvingKey(null);
       setWorkDoneNotes('');
       setWorkDonePhotos([]);
-      showToast(`Marked Work Done -> Pass: ${resolution.workDoneSummary}`);
+      showToast(`Saved to Google Drive · Work Done -> Pass: ${resolution.workDoneSummary}`);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not save Work Done resolution.'
@@ -510,8 +601,18 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     }
   };
 
-  const handleCreateComplaint = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleConfirmWorkDone = (issue: PendingIssueCard) => {
+    if (!selectedOutlet) return;
+    setConfirmAction({
+      title: 'Confirm Work Done & Update Google Drive?',
+      description: `Mark "${issue.title}" at ${selectedOutlet.name} as Work Done -> PASS. This saves a resolution record and updates the outlet's open issues and matching inspection sessions in Google Drive.`,
+      confirmLabel: 'Confirm & Save to Drive',
+      tone: 'emerald',
+      run: () => executeConfirmWorkDone(issue),
+    });
+  };
+
+  const executeCreateComplaint = async () => {
     if (!selectedOutlet) return;
     setSaving(true);
     setErrorMsg('');
@@ -531,7 +632,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
       setCmpRemarks('');
       setCmpPhotos([]);
       setShowNewComplaint(false);
-      showToast('Shop complaint / requirement logged.');
+      showToast('Shop complaint saved to Google Drive.');
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not log shop complaint.'
@@ -541,7 +642,19 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     }
   };
 
-  const handleResolveComplaint = async (complaint: ShopComplaintRecord) => {
+  const handleCreateComplaint = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedOutlet) return;
+    setConfirmAction({
+      title: 'Save Shop Complaint to Google Drive?',
+      description: `Log "${cmpTitle.trim()}" (${cmpCategory}) for ${selectedOutlet.name} with ${cmpPhotos.length} attached photo(s) in Google Drive.`,
+      confirmLabel: 'Save Complaint to Drive',
+      tone: 'primary',
+      run: executeCreateComplaint,
+    });
+  };
+
+  const executeResolveComplaint = async (complaint: ShopComplaintRecord) => {
     setSaving(true);
     setErrorMsg('');
     try {
@@ -557,7 +670,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
       setClosingComplaintId(null);
       setCmpCloseNotes('');
       setCmpClosePhotos([]);
-      showToast(`Complaint "${updated.title}" marked Work Done.`);
+      showToast(`Complaint "${updated.title}" marked Work Done in Google Drive.`);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not close shop complaint.'
@@ -565,6 +678,16 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleResolveComplaint = (complaint: ShopComplaintRecord) => {
+    setConfirmAction({
+      title: 'Close Complaint as Work Done in Google Drive?',
+      description: `Update "${complaint.title}" at ${selectedOutlet?.name || complaint.outletName} to WORK DONE and overwrite its complaint file in Google Drive.`,
+      confirmLabel: 'Update & Save to Drive',
+      tone: 'emerald',
+      run: () => executeResolveComplaint(complaint),
+    });
   };
 
   // Pre-audit Login Gate (Select Shop + Google Sign-In + Manager Name + Login Code)
@@ -626,14 +749,12 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
                   </code>
                 </div>
               )}
-              <button
-                type="button"
-                disabled={authLoading || !selectedOutletId}
+              <GoogleSignInButton
                 onClick={handleGoogleSignIn}
-                className="w-full min-h-[48px] rounded-xl bg-emerald-700 px-4 text-sm font-semibold text-white hover:bg-emerald-800 transition-colors disabled:opacity-60"
-              >
-                {authLoading ? 'Signing in…' : 'Step 2 · Sign in with Google'}
-              </button>
+                disabled={authLoading || !selectedOutletId}
+                label={authLoading ? 'Signing in…' : 'Step 2 · Sign in with Google'}
+                className="w-full"
+              />
             </div>
           ) : (
             <form onSubmit={handleUnlockManager} className="space-y-4">
@@ -649,13 +770,28 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
                   onClick={() => {
                     setManagerSession(null);
                     setLoginCodeInput('');
-                    signOut(auth);
+                    void signOutGoogle();
                   }}
                   className="shrink-0 font-semibold text-emerald-700 hover:underline"
                 >
                   Switch
                 </button>
               </div>
+
+              {!driveConnected && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 space-y-2 text-xs text-emerald-950">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <HardDrive className="h-4 w-4 shrink-0 text-emerald-700" />
+                    <span>Connect Google Drive to sync manager updates</span>
+                  </div>
+                  <GoogleSignInButton
+                    onClick={handleGoogleSignIn}
+                    disabled={authLoading}
+                    label={authLoading ? 'Connecting…' : 'Connect Google Drive'}
+                    className="w-full !min-h-[40px] !text-xs"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1.5">
@@ -772,9 +908,30 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
               </select>
             </label>
 
+            {/* Date Filter */}
+            <div className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700">
+              <Calendar className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+              <input
+                type="date"
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value)}
+                aria-label="Filter manager desk by date"
+                className="bg-transparent text-xs font-semibold text-slate-900 focus:outline-none"
+              />
+              {dateFilter && (
+                <button
+                  type="button"
+                  onClick={() => setDateFilter('')}
+                  className="text-[11px] font-semibold text-emerald-700 hover:underline"
+                >
+                  All
+                </button>
+              )}
+            </div>
+
             <button
               type="button"
-              onClick={refreshOutletWorkspace}
+              onClick={() => refreshOutletWorkspace(true)}
               disabled={loading}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
@@ -788,7 +945,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
                 onClick={() => {
                   setManagerSession(null);
                   setLoginCodeInput('');
-                  signOut(auth);
+                  void signOutGoogle();
                 }}
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
@@ -1086,6 +1243,18 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
                       )}
                     </div>
                   ))}
+                  {resolutionsNextToken && (
+                    <button
+                      type="button"
+                      disabled={loadingMoreResolutions}
+                      onClick={() => void handleLoadMoreResolutions()}
+                      className="w-full min-h-[40px] rounded-xl border border-emerald-200 bg-white text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      {loadingMoreResolutions
+                        ? 'Loading next 50…'
+                        : 'Load More Work Done History (next 50)'}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1357,11 +1526,38 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
                     </div>
                   );
                 })}
+                {complaintsNextToken && (
+                  <button
+                    type="button"
+                    disabled={loadingMoreComplaints}
+                    onClick={() => void handleLoadMoreComplaints()}
+                    className="w-full min-h-[42px] rounded-xl border border-sky-200 bg-white text-xs font-semibold text-sky-800 hover:bg-sky-50 disabled:opacity-50"
+                  >
+                    {loadingMoreComplaints
+                      ? 'Loading next 50…'
+                      : 'Load More Shop Complaints (next 50)'}
+                  </button>
+                )}
               </div>
             )}
           </div>
         )}
       </main>
+      <ConfirmActionModal
+        open={Boolean(confirmAction)}
+        title={confirmAction?.title || ''}
+        description={confirmAction?.description || ''}
+        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Drive'}
+        tone={confirmAction?.tone || 'emerald'}
+        busy={saving}
+        onConfirm={async () => {
+          if (!confirmAction) return;
+          const fn = confirmAction.run;
+          setConfirmAction(null);
+          await fn();
+        }}
+        onCancel={() => setConfirmAction(null)}
+      />
     </div>
   );
 };

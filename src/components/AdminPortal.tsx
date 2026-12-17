@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   AlertCircle,
   ArrowLeft,
@@ -10,11 +10,14 @@ import {
   ClipboardList,
   Clock,
   Edit3,
+  ExternalLink,
   Factory,
   FileText,
+  HardDrive,
   Lock,
   LogOut,
   Plus,
+  RefreshCw,
   Store,
   Trash2,
   Unlock,
@@ -25,16 +28,29 @@ import {
 } from 'lucide-react';
 import { MANAGEMENT_PIN } from '../data/checklists';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
-import { loadAllWorkAssignments } from '../services/assignmentService';
+import {
+  loadWorkAssignmentsPage,
+} from '../services/assignmentService';
 import {
   addCustomOutlet,
   deleteSubmittedSession,
   editSubmittedSession,
+  loadAdminSessionsPage,
   registerAdminWithPin,
   reopenLockedSession,
-  subscribeAdminSessionsByDate,
 } from '../services/auditService';
-import { auth, googleProvider } from '../services/firebase';
+import {
+  DRIVE_ROOT_FOLDER_NAME,
+  getDriveFolderShareUrl,
+  getSavedCustomDriveFolderId,
+  setCustomDriveFolderId,
+} from '../services/driveStorageService';
+import {
+  auth,
+  signInWithGoogleAndDrive,
+  signOutGoogle,
+  subscribeDriveToken,
+} from '../services/firebase';
 import {
   AdminSession,
   InspectionSessionRecord,
@@ -53,6 +69,8 @@ import { AdminEditSessionModal } from './AdminEditSessionModal';
 import { AdminFactoryTrackerView } from './AdminFactoryTrackerView';
 import { AdminManagerTrackerView } from './AdminManagerTrackerView';
 import { AssignWorkModal } from './AssignWorkModal';
+import { ConfirmActionModal } from './ConfirmActionModal';
+import { GoogleSignInButton } from './GoogleSignInButton';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ShopAuditReportView } from './ShopAuditReportView';
 import { WorkAssignmentsPanel } from './WorkAssignmentsPanel';
@@ -90,16 +108,22 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   // Admin workspace mode (Tracker + all 3 User Apps accessible inside Management Portal)
   const [adminWorkspace, setAdminWorkspace] =
     useState<AdminWorkspaceTab>('outlet_tracker');
+  const [visitedWorkspaces, setVisitedWorkspaces] = useState<Set<AdminWorkspaceTab>>(
+    () => new Set(['outlet_tracker'])
+  );
 
   // Dashboard filters & All-Shops Main Appearance Deck
   const [selectedDate, setSelectedDate] = useState<string>(getTodayDateString);
+  const [outletFilter, setOutletFilter] = useState<string>('all');
   const [selectedOutletId, setSelectedOutletId] = useState<string>(
     () => outlets[0]?.id || ''
   );
   const [sessionsForDate, setSessionsForDate] = useState<
     InspectionSessionRecord[]
   >([]);
+  const [sessionsNextToken, setSessionsNextToken] = useState<string | null>(null);
   const [loadingSessions, setLoadingSessions] = useState(false);
+  const [loadingMoreSessions, setLoadingMoreSessions] = useState(false);
   const reportPanelRef = useRef<HTMLDivElement | null>(null);
 
   // Add Shop state (Admin-only)
@@ -127,10 +151,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
   // Cross-Portal Work Assignments state
   const [assignments, setAssignments] = useState<WorkAssignment[]>([]);
+  const [assignmentsNextToken, setAssignmentsNextToken] = useState<string | null>(null);
   const [loadingAssignments, setLoadingAssignments] = useState(false);
+  const [loadingMoreAssignments, setLoadingMoreAssignments] = useState(false);
   const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [assignPrefill, setAssignPrefill] =
     useState<WorkAssignmentDraftPrefill | null>(null);
+
+  // Google Drive Cloud Storage modal & folder sharing state
+  const [driveConnected, setDriveConnected] = useState(false);
+  const [driveModalOpen, setDriveModalOpen] = useState(false);
+  const [driveFolderUrl, setDriveFolderUrl] = useState<string | null>(null);
+  const [customFolderInput, setCustomFolderInput] = useState('');
+  const [savingFolder, setSavingFolder] = useState(false);
+  const [driveModalError, setDriveModalError] = useState('');
+  const [driveModalSuccess, setDriveModalSuccess] = useState('');
+  const [confirmAddShopOpen, setConfirmAddShopOpen] = useState(false);
+
+  useEffect(() => {
+    return subscribeDriveToken(setDriveConnected);
+  }, []);
 
   // Keep Google Auth state synced
   useEffect(() => {
@@ -155,37 +195,165 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   }, [outlets, selectedOutletId]);
 
-  // Real-time Firestore listener for all sessions on selectedDate
+  // Load sessions from Google Drive (limit 50 + pagination) + IndexedDB for selectedDate & outletFilter
   useEffect(() => {
     if (!adminSession) return;
+    let active = true;
     setLoadingSessions(true);
-    const unsub = subscribeAdminSessionsByDate(selectedDate, (list) => {
-      setSessionsForDate(list);
-      setLoadingSessions(false);
-    });
-    return () => unsub();
-  }, [adminSession, selectedDate]);
+    loadAdminSessionsPage({
+      inspectionDate: selectedDate,
+      outletId: outletFilter,
+      pageSize: 50,
+    })
+      .then((res) => {
+        if (!active) return;
+        setSessionsForDate(res.items);
+        setSessionsNextToken(res.nextPageToken);
+      })
+      .finally(() => {
+        if (active) setLoadingSessions(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [adminSession, selectedDate, outletFilter, driveConnected]);
 
-  const refreshAssignments = async () => {
+  const handleManualRefreshSessions = async () => {
+    if (!adminSession) return;
+    setLoadingSessions(true);
+    try {
+      const res = await loadAdminSessionsPage({
+        inspectionDate: selectedDate,
+        outletId: outletFilter,
+        pageSize: 50,
+        forceRefresh: true,
+      });
+      setSessionsForDate(res.items);
+      setSessionsNextToken(res.nextPageToken);
+    } finally {
+      setLoadingSessions(false);
+    }
+  };
+
+  const handleLoadMoreSessions = async () => {
+    if (!adminSession || !sessionsNextToken || loadingMoreSessions) return;
+    setLoadingMoreSessions(true);
+    try {
+      const res = await loadAdminSessionsPage({
+        inspectionDate: selectedDate,
+        outletId: outletFilter,
+        pageSize: 50,
+        pageToken: sessionsNextToken,
+      });
+      setSessionsForDate((prev) => {
+        const map = new Map(prev.map((s) => [s.id, s]));
+        res.items.forEach((s) => map.set(s.id, s));
+        return Array.from(map.values());
+      });
+      setSessionsNextToken(res.nextPageToken);
+    } finally {
+      setLoadingMoreSessions(false);
+    }
+  };
+
+  const refreshAssignments = async (forceRefresh = false) => {
     if (!adminSession) return;
     setLoadingAssignments(true);
     try {
-      const list = await loadAllWorkAssignments();
-      setAssignments(list);
+      const res = await loadWorkAssignmentsPage({ pageSize: 50, forceRefresh });
+      setAssignments(res.items);
+      setAssignmentsNextToken(res.nextPageToken);
     } finally {
       setLoadingAssignments(false);
     }
   };
 
+  const handleLoadMoreAssignments = async () => {
+    if (!adminSession || !assignmentsNextToken || loadingMoreAssignments) return;
+    setLoadingMoreAssignments(true);
+    try {
+      const res = await loadWorkAssignmentsPage({
+        pageSize: 50,
+        pageToken: assignmentsNextToken,
+      });
+      setAssignments((prev) => {
+        const map = new Map(prev.map((a) => [a.id, a]));
+        res.items.forEach((a) => map.set(a.id, a));
+        return Array.from(map.values()).sort((a, b) =>
+          b.assignedAtIso.localeCompare(a.assignedAtIso)
+        );
+      });
+      setAssignmentsNextToken(res.nextPageToken);
+    } finally {
+      setLoadingMoreAssignments(false);
+    }
+  };
+
   useEffect(() => {
     if (!adminSession) return;
-    refreshAssignments();
+    refreshAssignments(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adminSession]);
+  }, [adminSession, driveConnected]);
+
+  const selectAdminWorkspace = (tab: AdminWorkspaceTab) => {
+    setVisitedWorkspaces((prev) => {
+      if (prev.has(tab)) return prev;
+      const next = new Set(prev);
+      next.add(tab);
+      return next;
+    });
+    setAdminWorkspace(tab);
+  };
 
   const openAssignWorkModal = (prefill: WorkAssignmentDraftPrefill | null) => {
     setAssignPrefill(prefill);
     setAssignModalOpen(true);
+  };
+
+  const handleOpenDriveModal = async () => {
+    setDriveModalOpen(true);
+    setDriveModalError('');
+    setDriveModalSuccess('');
+    try {
+      const [savedId, url] = await Promise.all([
+        getSavedCustomDriveFolderId(),
+        getDriveFolderShareUrl(),
+      ]);
+      setCustomFolderInput(savedId);
+      setDriveFolderUrl(url);
+    } catch (err) {
+      setDriveModalError(
+        err instanceof Error ? err.message : 'Could not inspect Google Drive folder.'
+      );
+    }
+  };
+
+  const handleSaveCustomDriveFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingFolder(true);
+    setDriveModalError('');
+    setDriveModalSuccess('');
+    try {
+      const saved = await setCustomDriveFolderId(customFolderInput);
+      const url = await getDriveFolderShareUrl();
+      setCustomFolderInput(saved);
+      setDriveFolderUrl(url);
+      setDriveModalSuccess(
+        saved
+          ? 'Shared Google Drive folder linked! Refreshing audit records…'
+          : 'Reverted to automatic SRLB_Audit_Cloud_Storage folder.'
+      );
+      await Promise.all([
+        handleManualRefreshSessions(),
+        refreshAssignments(true),
+      ]);
+    } catch (err) {
+      setDriveModalError(
+        err instanceof Error ? err.message : 'Could not save Google Drive folder ID.'
+      );
+    } finally {
+      setSavingFolder(false);
+    }
   };
 
   const outletSessionsMap = useMemo(() => {
@@ -210,7 +378,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     setUnauthorizedDomain('');
     setSigningInGoogle(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithGoogleAndDrive();
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
       const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
@@ -278,7 +446,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     setPinInput('');
   };
 
-  const handleAddShop = async (e: React.FormEvent) => {
+  const handleAddShop = (e: React.FormEvent) => {
     e.preventDefault();
     setShopError('');
     setShopSuccess('');
@@ -287,6 +455,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       setShopError('Enter a valid shop name (at least 2 characters).');
       return;
     }
+    setConfirmAddShopOpen(true);
+  };
+
+  const executeAddShop = async () => {
+    const trimmed = newShopName.trim();
     setAddingShop(true);
     try {
       const created = await addCustomOutlet(
@@ -297,9 +470,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       );
       setNewShopName('');
       setShowAddShop(false);
+      setConfirmAddShopOpen(false);
       setSelectedOutletId(created.id);
-      setShopSuccess(`Added "${created.name}" to the outlets directory.`);
+      setShopSuccess(`Added "${created.name}" and synced outlets.json to Google Drive.`);
     } catch (err) {
+      setConfirmAddShopOpen(false);
       setShopError(err instanceof Error ? err.message : 'Failed to add shop.');
     } finally {
       setAddingShop(false);
@@ -497,20 +672,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             )}
 
             {!firebaseUser ? (
-              <button
-                type="button"
+              <GoogleSignInButton
                 onClick={handleGoogleSignIn}
                 disabled={signingInGoogle}
-                className="flex w-full min-h-[48px] items-center justify-center gap-3 rounded-xl bg-red-600 px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-red-700 disabled:opacity-60 transition-colors"
-              >
-                <svg className="h-5 w-5 bg-white rounded-full p-0.5" viewBox="0 0 24 24">
-                  <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z" />
-                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z" />
-                  <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z" />
-                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z" />
-                </svg>
-                {signingInGoogle ? 'Signing in…' : 'Sign In with Google'}
-              </button>
+                label={signingInGoogle ? 'Signing in…' : 'Sign in with Google'}
+                className="w-full"
+              />
             ) : (
               <form onSubmit={handleAdminUnlock} className="space-y-4">
                 <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5">
@@ -524,12 +691,27 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => signOut(auth)}
+                    onClick={() => void signOutGoogle()}
                     className="shrink-0 text-xs font-semibold text-red-700 hover:underline"
                   >
                     Switch
                   </button>
                 </div>
+
+                {!driveConnected && (
+                  <div className="rounded-xl border border-red-200 bg-red-50 p-3 space-y-2 text-xs text-red-950">
+                    <div className="flex items-center gap-2 font-semibold">
+                      <HardDrive className="h-4 w-4 shrink-0 text-red-600" />
+                      <span>Connect Google Drive to sync cloud audit files</span>
+                    </div>
+                    <GoogleSignInButton
+                      onClick={handleGoogleSignIn}
+                      disabled={signingInGoogle}
+                      label={signingInGoogle ? 'Connecting…' : 'Connect Google Drive'}
+                      className="w-full !min-h-[40px] !text-xs"
+                    />
+                  </div>
+                )}
 
                 {loginError && (
                   <div className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-800">
@@ -599,12 +781,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 SRLB Management Tracker
               </span>
               <span className="text-xs text-slate-500 block truncate">
-                Manager: {adminSession.managerName} ({adminSession.email}) · Live Sync
+                Manager: {adminSession.managerName} ({adminSession.email}) · Google Drive Cloud
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
             {!isOnline && (
               <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700">
                 <WifiOff className="h-3.5 w-3.5" />
@@ -612,6 +794,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </span>
             )}
             <PWAInstallButton variant="red" />
+            <button
+              type="button"
+              onClick={() => void handleOpenDriveModal()}
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold ${
+                driveConnected
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+              }`}
+            >
+              <HardDrive className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Drive Cloud</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -627,7 +821,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               type="button"
               onClick={async () => {
                 setAdminSession(null);
-                await signOut(auth);
+                await signOutGoogle();
                 onBackToRoles();
               }}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50"
@@ -644,7 +838,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         <section className="rounded-2xl border border-slate-200 bg-white p-2 flex flex-wrap gap-2 shadow-xs">
           <button
             type="button"
-            onClick={() => setAdminWorkspace('outlet_tracker')}
+            onClick={() => selectAdminWorkspace('outlet_tracker')}
             className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors ${
               adminWorkspace === 'outlet_tracker'
                 ? 'bg-red-600 text-white'
@@ -657,7 +851,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
           <button
             type="button"
-            onClick={() => setAdminWorkspace('factory_tracker')}
+            onClick={() => selectAdminWorkspace('factory_tracker')}
             className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors ${
               adminWorkspace === 'factory_tracker'
                 ? 'bg-amber-700 text-white'
@@ -670,7 +864,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
           <button
             type="button"
-            onClick={() => setAdminWorkspace('manager_tracker')}
+            onClick={() => selectAdminWorkspace('manager_tracker')}
             className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors ${
               adminWorkspace === 'manager_tracker'
                 ? 'bg-emerald-700 text-white'
@@ -683,7 +877,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
           <button
             type="button"
-            onClick={() => setAdminWorkspace('assignments')}
+            onClick={() => selectAdminWorkspace('assignments')}
             className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors ${
               adminWorkspace === 'assignments'
                 ? 'bg-slate-900 text-white'
@@ -695,41 +889,50 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </button>
         </section>
 
-        {adminWorkspace === 'factory_tracker' && (
-          <AdminFactoryTrackerView
-            assignments={assignments}
-            onAssignWork={openAssignWorkModal}
-          />
+        {visitedWorkspaces.has('factory_tracker') && (
+          <div className={adminWorkspace === 'factory_tracker' ? '' : 'hidden'}>
+            <AdminFactoryTrackerView
+              assignments={assignments}
+              onAssignWork={openAssignWorkModal}
+            />
+          </div>
         )}
 
-        {adminWorkspace === 'manager_tracker' && (
-          <AdminManagerTrackerView
-            outlets={outlets}
-            assignments={assignments}
-            onAssignWork={openAssignWorkModal}
-          />
+        {visitedWorkspaces.has('manager_tracker') && (
+          <div className={adminWorkspace === 'manager_tracker' ? '' : 'hidden'}>
+            <AdminManagerTrackerView
+              outlets={outlets}
+              assignments={assignments}
+              onAssignWork={openAssignWorkModal}
+            />
+          </div>
         )}
 
-        {adminWorkspace === 'assignments' && (
-          <WorkAssignmentsPanel
-            assignments={assignments}
-            adminActorName={adminSession.managerName}
-            loading={loadingAssignments}
-            onRefresh={refreshAssignments}
-            onOpenAssignModal={openAssignWorkModal}
-            onAssignmentUpdated={(updated) =>
-              setAssignments((prev) =>
-                prev.map((a) => (a.id === updated.id ? updated : a))
-              )
-            }
-            onAssignmentDeleted={(id) =>
-              setAssignments((prev) => prev.filter((a) => a.id !== id))
-            }
-          />
+        {visitedWorkspaces.has('assignments') && (
+          <div className={adminWorkspace === 'assignments' ? '' : 'hidden'}>
+            <WorkAssignmentsPanel
+              assignments={assignments}
+              outlets={outlets}
+              adminActorName={adminSession.managerName}
+              loading={loadingAssignments}
+              hasMore={Boolean(assignmentsNextToken)}
+              loadingMore={loadingMoreAssignments}
+              onLoadMore={() => void handleLoadMoreAssignments()}
+              onRefresh={() => refreshAssignments(true)}
+              onOpenAssignModal={openAssignWorkModal}
+              onAssignmentUpdated={(updated) =>
+                setAssignments((prev) =>
+                  prev.map((a) => (a.id === updated.id ? updated : a))
+                )
+              }
+              onAssignmentDeleted={(id) =>
+                setAssignments((prev) => prev.filter((a) => a.id !== id))
+              }
+            />
+          </div>
         )}
 
-        {adminWorkspace === 'outlet_tracker' && (
-          <>
+        <div className={adminWorkspace === 'outlet_tracker' ? 'space-y-6' : 'hidden'}>
             {/* Date Filter Bar & KPI Strip */}
             <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -758,12 +961,41 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             >
               <ChevronRight className="h-5 w-5" />
             </button>
+            <div className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 min-h-[44px]">
+              <Store className="h-4 w-4 text-red-600 shrink-0" />
+              <select
+                value={outletFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setOutletFilter(val);
+                  if (val !== 'all') setSelectedOutletId(val);
+                }}
+                aria-label="Filter outlet tracker by shop"
+                className="text-xs font-semibold text-slate-900 bg-transparent focus:outline-none max-w-[160px]"
+              >
+                <option value="all">All Outlets ({outlets.length})</option>
+                {outlets.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.shortName}
+                  </option>
+                ))}
+              </select>
+            </div>
             <button
               type="button"
               onClick={() => setSelectedDate(getTodayDateString())}
               className="min-h-[44px] rounded-xl border border-slate-200 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Today
+            </button>
+            <button
+              type="button"
+              disabled={loadingSessions}
+              onClick={() => void handleManualRefreshSessions()}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingSessions ? 'animate-spin' : ''}`} />
+              Sync Drive
             </button>
             <button
               type="button"
@@ -869,7 +1101,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {outlets.map((outlet) => {
+            {outlets
+              .filter((o) => outletFilter === 'all' || o.id === outletFilter)
+              .map((outlet) => {
               const pair = outletSessionsMap.get(outlet.id) || {
                 morning: null,
                 evening: null,
@@ -962,6 +1196,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               );
             })}
           </div>
+          {sessionsNextToken && (
+            <button
+              type="button"
+              disabled={loadingMoreSessions}
+              onClick={() => void handleLoadMoreSessions()}
+              className="w-full min-h-[42px] rounded-xl border border-red-200 bg-white text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
+            >
+              {loadingMoreSessions
+                ? 'Loading next 50 submissions…'
+                : 'Load More Submissions for Date (next 50)'}
+            </button>
+          )}
         </section>
 
         {/* Selected Outlet Quick Action & Full Audit Report */}
@@ -1026,8 +1272,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             />
           </div>
         )}
-          </>
-        )}
+        </div>
       </main>
 
       {/* Cross-Portal Assign Work Modal */}
@@ -1082,7 +1327,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             </div>
             <p className="text-sm text-slate-600">
-              This will permanently delete the submitted checklist report from Cloud Sync and Management Tracker.
+              This will permanently delete the submitted checklist report from Google Drive Cloud Storage and Management Tracker.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -1209,6 +1454,121 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </form>
         </div>
       )}
+      {/* Google Drive Cloud Storage & Shared Folder Modal */}
+      {driveModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-lg font-bold text-slate-900 flex items-center gap-2">
+                  <HardDrive className="h-5 w-5 text-red-600" />
+                  Google Drive Cloud Storage
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  Folder: <strong>{DRIVE_ROOT_FOLDER_NAME}</strong> · All audit logs, photos, complaints, and assignments are stored directly in Google Drive.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDriveModalOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {!driveConnected ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+                <p className="text-xs text-amber-950">
+                  Connect Google Drive to view or configure your shared team storage folder.
+                </p>
+                <GoogleSignInButton
+                  onClick={handleGoogleSignIn}
+                  disabled={signingInGoogle}
+                  label={signingInGoogle ? 'Connecting…' : 'Connect Google Drive'}
+                  className="w-full"
+                />
+              </div>
+            ) : (
+              <>
+                {driveFolderUrl && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-emerald-950">
+                      <span className="font-semibold block">Active Cloud Storage Folder</span>
+                      <span className="text-[11px] text-emerald-800">
+                        Share this folder in Google Drive with Supervisors &amp; Managers so all portals sync to the same folder.
+                      </span>
+                    </div>
+                    <a
+                      href={driveFolderUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 shrink-0"
+                    >
+                      Open in Drive
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveCustomDriveFolder} className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Shared Google Drive Folder ID or URL (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={customFolderInput}
+                      onChange={(e) => setCustomFolderInput(e.target.value)}
+                      placeholder="Paste shared Drive folder URL or ID (leave blank for default)"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
+                    />
+                  </div>
+
+                  {driveModalError && (
+                    <p className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                      {driveModalError}
+                    </p>
+                  )}
+                  {driveModalSuccess && (
+                    <p className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800">
+                      {driveModalSuccess}
+                    </p>
+                  )}
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDriveModalOpen(false)}
+                      className="min-h-[42px] rounded-xl border border-slate-200 px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingFolder}
+                      className="min-h-[42px] rounded-xl bg-red-600 px-5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
+                    >
+                      {savingFolder ? 'Linking…' : 'Save Folder Link'}
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={confirmAddShopOpen}
+        title="Add New Outlet to Google Drive?"
+        description={`Add "${newShopName.trim()}" to the outlets directory and update outlets.json in Google Drive for all portals.`}
+        confirmLabel="Add Shop & Save to Drive"
+        tone="danger"
+        busy={addingShop}
+        onConfirm={executeAddShop}
+        onCancel={() => setConfirmAddShopOpen(false)}
+      />
     </div>
   );
 };

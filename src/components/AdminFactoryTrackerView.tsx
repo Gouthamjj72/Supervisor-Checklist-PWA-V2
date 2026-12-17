@@ -24,7 +24,7 @@ import {
 } from '../data/factoryChecklists';
 import {
   evaluateCriticalFailures,
-  listFactoryAuditHistory,
+  listFactoryAuditHistoryPage,
   loadFactoryDayData,
 } from '../services/factoryService';
 import {
@@ -94,25 +94,58 @@ export const AdminFactoryTrackerView: React.FC<AdminFactoryTrackerViewProps> = (
 
   const [deptFilter, setDeptFilter] = useState<FactoryDepartmentId | 'all'>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
+  const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
+  const [historyNextToken, setHistoryNextToken] = useState<string | null>(null);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
 
-  const refreshData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [dayData, hist] = await Promise.all([
-        loadFactoryDayData(auditDate),
-        listFactoryAuditHistory(15),
-      ]);
-      setSubmissions(dayData.submissions);
-      setFinalAudit(dayData.finalAudit);
-      setHistory(hist);
-    } finally {
-      setLoading(false);
-    }
-  }, [auditDate]);
+  const refreshData = useCallback(
+    async (forceRefresh = false) => {
+      setLoading(true);
+      try {
+        const [dayData, histPage] = await Promise.all([
+          loadFactoryDayData(auditDate, { forceRefresh }),
+          listFactoryAuditHistoryPage({
+            dateFilter: historyDateFilter,
+            pageSize: 50,
+            forceRefresh,
+          }),
+        ]);
+        setSubmissions(dayData.submissions);
+        setFinalAudit(dayData.finalAudit);
+        setHistory(histPage.items);
+        setHistoryNextToken(histPage.nextPageToken);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [auditDate, historyDateFilter]
+  );
 
   useEffect(() => {
-    refreshData();
+    refreshData(false);
   }, [refreshData]);
+
+  const handleLoadMoreHistory = async () => {
+    if (!historyNextToken || loadingMoreHistory) return;
+    setLoadingMoreHistory(true);
+    try {
+      const next = await listFactoryAuditHistoryPage({
+        dateFilter: historyDateFilter,
+        pageSize: 50,
+        pageToken: historyNextToken,
+      });
+      setHistory((prev) => {
+        const map = new Map(prev.map((h) => [h.auditDate, h]));
+        next.items.forEach((h) => map.set(h.auditDate, h));
+        return Array.from(map.values()).sort((a, b) =>
+          b.auditDate.localeCompare(a.auditDate)
+        );
+      });
+      setHistoryNextToken(next.nextPageToken);
+    } finally {
+      setLoadingMoreHistory(false);
+    }
+  };
 
   const kpis = useMemo(() => {
     let submittedDepts = 0;
@@ -289,7 +322,7 @@ export const AdminFactoryTrackerView: React.FC<AdminFactoryTrackerViewProps> = (
             </button>
             <button
               type="button"
-              onClick={refreshData}
+              onClick={() => refreshData(true)}
               disabled={loading}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
@@ -794,11 +827,31 @@ export const AdminFactoryTrackerView: React.FC<AdminFactoryTrackerViewProps> = (
         </section>
 
         <section className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
-          <div className="flex items-center gap-2">
-            <History className="h-4 w-4 text-amber-700" />
-            <h3 className="font-display text-sm font-bold text-slate-900">
-              Recent Factory Audit History ({history.length})
-            </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <History className="h-4 w-4 text-amber-700" />
+              <h3 className="font-display text-sm font-bold text-slate-900">
+                Recent Factory Audit History ({history.length})
+              </h3>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="date"
+                value={historyDateFilter}
+                onChange={(e) => setHistoryDateFilter(e.target.value)}
+                aria-label="Filter factory history by date"
+                className="min-h-[32px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-medium text-slate-800"
+              />
+              {historyDateFilter && (
+                <button
+                  type="button"
+                  onClick={() => setHistoryDateFilter('')}
+                  className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                >
+                  All
+                </button>
+              )}
+            </div>
           </div>
           {history.length === 0 ? (
             <p className="text-xs text-slate-500">No finalized factory audits recorded yet.</p>
@@ -836,6 +889,16 @@ export const AdminFactoryTrackerView: React.FC<AdminFactoryTrackerViewProps> = (
                   </span>
                 </button>
               ))}
+              {historyNextToken && (
+                <button
+                  type="button"
+                  disabled={loadingMoreHistory}
+                  onClick={() => void handleLoadMoreHistory()}
+                  className="w-full min-h-[38px] rounded-xl border border-amber-200 bg-amber-50 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                >
+                  {loadingMoreHistory ? 'Loading next 50…' : 'Load More History (next 50)'}
+                </button>
+              )}
             </div>
           )}
         </section>

@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { AlertTriangle, ExternalLink, X } from 'lucide-react';
+import { HardDrive, X } from 'lucide-react';
 import { DEFAULT_OUTLETS } from './data/checklists';
 import { AdminPortal } from './components/AdminPortal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FactoryPortal } from './components/FactoryPortal';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { ManagerPortal } from './components/ManagerPortal';
 import { RoleSelectionScreen } from './components/RoleSelectionScreen';
 import { UserAuthAndGate } from './components/UserAuthAndGate';
@@ -16,8 +17,8 @@ import {
 } from './services/auditService';
 import {
   auth,
-  FIRESTORE_QUOTA_UPGRADE_URL,
-  subscribeQuotaExceeded,
+  signInWithGoogleAndDrive,
+  subscribeDriveToken,
 } from './services/firebase';
 import {
   getAppState,
@@ -34,12 +35,18 @@ export default function App() {
   const [supervisor, setSupervisor] = useState<SupervisorUser | null>(null);
   const [outlets, setOutlets] = useState<Outlet[]>(DEFAULT_OUTLETS);
   const [lockedOutlet, setLockedOutlet] = useState<Outlet | null>(null);
-  const [quotaExceeded, setQuotaExceeded] = useState(false);
-  const [quotaDismissed, setQuotaDismissed] = useState(false);
+  const [driveConnected, setDriveConnected] = useState(false);
+  const [drivePromptDismissed, setDrivePromptDismissed] = useState(false);
+  const [connectingDrive, setConnectingDrive] = useState(false);
+  const [driveError, setDriveError] = useState('');
 
   useEffect(() => {
-    return subscribeQuotaExceeded((exceeded) => {
-      setQuotaExceeded(exceeded);
+    return subscribeDriveToken((connected) => {
+      setDriveConnected(connected);
+      if (connected) {
+        setDrivePromptDismissed(false);
+        setDriveError('');
+      }
     });
   }, []);
 
@@ -93,20 +100,20 @@ export default function App() {
     };
   }, [supervisor?.uid, outlets]);
 
-  // Subscribe to shared outlets list (15 defaults + custom additions)
+  // Subscribe to shared outlets list (15 defaults + custom additions) and refresh once Drive connects
   useEffect(() => {
     const unsub = subscribeOutlets((merged) => {
       setOutlets(merged);
     });
     return () => unsub();
-  }, []);
+  }, [driveConnected]);
 
-  // Auto-drain offline sync queue whenever connectivity returns
+  // Auto-drain offline sync queue whenever online & Google Drive is connected
   useEffect(() => {
-    if (isOnline && supervisor) {
+    if (isOnline && driveConnected && firebaseUser) {
       drainPendingSyncQueue().catch(console.error);
     }
-  }, [isOnline, supervisor]);
+  }, [isOnline, driveConnected, firebaseUser]);
 
   const handleSelectOutletContinue = async (outlet: Outlet) => {
     if (supervisor) {
@@ -123,32 +130,47 @@ export default function App() {
     setPortalMode('role_select');
   };
 
+  const handleReconnectDrive = async () => {
+    setConnectingDrive(true);
+    setDriveError('');
+    try {
+      await signInWithGoogleAndDrive();
+    } catch (err) {
+      setDriveError(
+        err instanceof Error ? err.message : 'Could not connect Google Drive.'
+      );
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
   return (
     <ErrorBoundary>
-      {quotaExceeded && !quotaDismissed && (
-        <div className="border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950">
+      {firebaseUser && !driveConnected && isOnline && !drivePromptDismissed && (
+        <div className="border-b border-sky-200 bg-sky-50 px-4 py-2.5 text-xs text-sky-950">
           <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+              <HardDrive className="h-4 w-4 shrink-0 text-sky-700" />
               <span>
-                Daily cloud database read quota reached (resets midnight Pacific). The app is running safely on local offline storage.
+                {driveError ? (
+                  <span className="font-semibold text-red-700">{driveError}</span>
+                ) : (
+                  'Google Drive cloud sync paused after page reload. Connect Google Drive to sync reports across devices.'
+                )}
               </span>
             </div>
-            <div className="flex items-center gap-3 shrink-0">
-              <a
-                href={FIRESTORE_QUOTA_UPGRADE_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-semibold text-amber-900 underline hover:text-amber-700"
-              >
-                Manage Quota
-                <ExternalLink className="h-3 w-3" />
-              </a>
+            <div className="flex items-center gap-2 shrink-0">
+              <GoogleSignInButton
+                onClick={handleReconnectDrive}
+                disabled={connectingDrive}
+                label={connectingDrive ? 'Connecting…' : 'Connect Google Drive'}
+                className="!min-h-[34px] !px-3 !py-1 !text-[11px]"
+              />
               <button
                 type="button"
-                onClick={() => setQuotaDismissed(true)}
-                className="rounded p-1 text-amber-800 hover:bg-amber-200/60"
-                aria-label="Dismiss quota notice"
+                onClick={() => setDrivePromptDismissed(true)}
+                className="rounded p-1 text-sky-800 hover:bg-sky-200/60"
+                aria-label="Dismiss Drive sync notice"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

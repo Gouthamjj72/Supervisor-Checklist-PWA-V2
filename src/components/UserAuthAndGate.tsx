@@ -1,13 +1,18 @@
-import React, { useState } from 'react';
-import { signInWithPopup, signOut } from 'firebase/auth';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
   Check,
+  HardDrive,
   LogOut,
 } from 'lucide-react';
-import { auth, googleProvider } from '../services/firebase';
+import {
+  signInWithGoogleAndDrive,
+  signOutGoogle,
+  subscribeDriveToken,
+} from '../services/firebase';
 import { Outlet, SupervisorUser } from '../types/audit';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface UserAuthAndGateProps {
   supervisor: SupervisorUser | null;
@@ -27,13 +32,18 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
   const [unauthorizedDomain, setUnauthorizedDomain] = useState('');
   const [domainCopied, setDomainCopied] = useState(false);
   const [chosenOutletId, setChosenOutletId] = useState<string>('');
+  const [driveConnected, setDriveConnected] = useState(false);
+
+  useEffect(() => {
+    return subscribeDriveToken(setDriveConnected);
+  }, []);
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
     setUnauthorizedDomain('');
     setSigningIn(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithGoogleAndDrive();
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
       const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
@@ -68,7 +78,7 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
 
   const selectedOutlet = outlets.find((o) => o.id === chosenOutletId);
 
-  // Step 1: Mandatory Google Sign-In
+  // Step 1: Mandatory Google Sign-In with Google Drive Cloud Storage access
   if (!supervisor) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col">
@@ -106,7 +116,7 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
               Supervisor Sign In
             </h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-              Sign in with your Google account (Gmail ID &amp; Full Name) to begin your daily outlet inspection.
+              Sign in with your Google account and grant Google Drive access to sync daily outlet inspections to cloud storage.
             </p>
 
             {authError && (
@@ -137,20 +147,12 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
               </div>
             )}
 
-            <button
-              type="button"
+            <GoogleSignInButton
               onClick={handleGoogleSignIn}
               disabled={signingIn}
-              className="mt-6 flex w-full min-h-[48px] items-center justify-center gap-3 rounded-xl bg-sky-600 px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-60 transition-colors"
-            >
-              <svg className="h-5 w-5 bg-white rounded-full p-0.5" viewBox="0 0 24 24">
-                <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z" />
-                <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z" />
-                <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z" />
-                <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z" />
-              </svg>
-              {signingIn ? 'Signing in…' : 'Sign In with Google'}
-            </button>
+              label={signingIn ? 'Signing in…' : 'Sign in with Google'}
+              className="mt-6 w-full"
+            />
           </div>
         </main>
       </div>
@@ -180,7 +182,7 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => signOut(auth)}
+              onClick={() => void signOutGoogle()}
               className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -190,7 +192,24 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-4xl flex-1 px-4 py-6 pb-28 sm:px-8">
+      <main className="mx-auto w-full max-w-4xl flex-1 px-4 py-6 pb-28 sm:px-8 space-y-4">
+        {!driveConnected && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5 text-xs text-amber-950">
+              <HardDrive className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+              <span>
+                Connect Google Drive to sync outlets, reminders, and inspection reports to cloud storage.
+              </span>
+            </div>
+            <GoogleSignInButton
+              onClick={handleGoogleSignIn}
+              disabled={signingIn}
+              label={signingIn ? 'Connecting…' : 'Connect Google Drive'}
+              className="!min-h-[38px] !px-3.5 !py-1.5 !text-xs shrink-0"
+            />
+          </div>
+        )}
+
         <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4 text-sm text-sky-900">
           Choose <strong>one outlet</strong> for this inspection session. Once you tap <strong>Continue</strong>, your workspace locks strictly to that shop.
         </div>

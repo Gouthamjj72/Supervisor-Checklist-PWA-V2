@@ -13,17 +13,23 @@ import {
   updateWorkAssignmentStatus,
 } from '../services/assignmentService';
 import {
+  Outlet,
   WorkAssignment,
   WorkAssignmentDraftPrefill,
   WorkAssignmentPortal,
   WorkAssignmentStatus,
 } from '../types/audit';
 import { formatTimestamp } from '../utils/imageCompress';
+import { ConfirmActionModal } from './ConfirmActionModal';
 
 interface WorkAssignmentsPanelProps {
   assignments: WorkAssignment[];
+  outlets?: Outlet[];
   adminActorName: string;
   loading: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   onRefresh: () => void;
   onOpenAssignModal: (prefill: WorkAssignmentDraftPrefill | null) => void;
   onAssignmentUpdated: (updated: WorkAssignment) => void;
@@ -38,8 +44,12 @@ const PORTAL_LABELS: Record<WorkAssignmentPortal, string> = {
 
 export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
   assignments,
+  outlets = [],
   adminActorName,
   loading,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   onRefresh,
   onOpenAssignModal,
   onAssignmentUpdated,
@@ -47,17 +57,37 @@ export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
 }) => {
   const [portalFilter, setPortalFilter] = useState<'all' | WorkAssignmentPortal>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | WorkAssignmentStatus>('all');
+  const [outletFilter, setOutletFilter] = useState<string>('all');
+  const [dateFilter, setDateFilter] = useState<string>('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [pendingStatusChange, setPendingStatusChange] = useState<{
+    assignment: WorkAssignment;
+    nextStatus: WorkAssignmentStatus;
+  } | null>(null);
 
   const filtered = useMemo(() => {
     return assignments.filter((a) => {
       if (portalFilter !== 'all' && a.targetPortal !== portalFilter) return false;
       if (statusFilter !== 'all' && a.status !== statusFilter) return false;
+      if (
+        outletFilter !== 'all' &&
+        a.targetScopeId !== outletFilter &&
+        a.targetScopeId !== 'all_outlets'
+      ) {
+        return false;
+      }
+      if (
+        dateFilter &&
+        a.dueDate !== dateFilter &&
+        a.assignedAtIso.slice(0, 10) !== dateFilter
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [assignments, portalFilter, statusFilter]);
+  }, [assignments, portalFilter, statusFilter, outletFilter, dateFilter]);
 
   const counts = useMemo(() => {
     return {
@@ -154,6 +184,41 @@ export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
               <option value="in_progress">In Progress</option>
               <option value="completed">Completed</option>
             </select>
+
+            {outlets.length > 0 && (
+              <select
+                value={outletFilter}
+                onChange={(e) => setOutletFilter(e.target.value)}
+                aria-label="Filter assignments by outlet"
+                className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
+              >
+                <option value="all">All Outlets</option>
+                {outlets.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.shortName}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <div className="flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 min-h-[40px]">
+              <input
+                type="date"
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value)}
+                aria-label="Filter assignments by date"
+                className="text-xs font-semibold text-slate-800 bg-transparent focus:outline-none"
+              />
+              {dateFilter && (
+                <button
+                  type="button"
+                  onClick={() => setDateFilter('')}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+                >
+                  All
+                </button>
+              )}
+            </div>
 
             <button
               type="button"
@@ -324,7 +389,9 @@ export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
                     <button
                       type="button"
                       disabled={busyId === a.id}
-                      onClick={() => handleStatusChange(a, 'completed')}
+                      onClick={() =>
+                        setPendingStatusChange({ assignment: a, nextStatus: 'completed' })
+                      }
                       className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
@@ -334,7 +401,9 @@ export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
                     <button
                       type="button"
                       disabled={busyId === a.id}
-                      onClick={() => handleStatusChange(a, 'assigned')}
+                      onClick={() =>
+                        setPendingStatusChange({ assignment: a, nextStatus: 'assigned' })
+                      }
                       className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                     >
                       Reopen
@@ -349,7 +418,7 @@ export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
                         onClick={() => handleDelete(a.id)}
                         className="rounded-xl bg-red-600 px-3 py-2 text-xs font-semibold text-white hover:bg-red-700"
                       >
-                        Confirm Delete
+                        Delete from Drive
                       </button>
                       <button
                         type="button"
@@ -374,7 +443,48 @@ export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
             </div>
           ))
         )}
+        {hasMore && onLoadMore && (
+          <button
+            type="button"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+            className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+          >
+            {loadingMore ? 'Loading next 50…' : 'Load More Assignments (next 50)'}
+          </button>
+        )}
       </section>
+      <ConfirmActionModal
+        open={Boolean(pendingStatusChange)}
+        title={
+          pendingStatusChange?.nextStatus === 'completed'
+            ? 'Mark Work Assignment Completed?'
+            : 'Reopen Work Assignment?'
+        }
+        description={
+          pendingStatusChange
+            ? `This will update "${pendingStatusChange.assignment.title}" (${pendingStatusChange.assignment.targetScopeName}) to "${
+                pendingStatusChange.nextStatus === 'completed' ? 'Completed' : 'Assigned'
+              }" in Google Drive.`
+            : ''
+        }
+        confirmLabel={
+          pendingStatusChange?.nextStatus === 'completed'
+            ? 'Confirm & Save to Drive'
+            : 'Reopen & Save to Drive'
+        }
+        tone={pendingStatusChange?.nextStatus === 'completed' ? 'emerald' : 'amber'}
+        busy={Boolean(
+          pendingStatusChange && busyId === pendingStatusChange.assignment.id
+        )}
+        onConfirm={async () => {
+          if (!pendingStatusChange) return;
+          const target = pendingStatusChange;
+          await handleStatusChange(target.assignment, target.nextStatus);
+          setPendingStatusChange(null);
+        }}
+        onCancel={() => setPendingStatusChange(null)}
+      />
     </div>
   );
 };

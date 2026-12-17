@@ -1,6 +1,5 @@
 import React from 'react';
-import { AlertTriangle, ExternalLink, RotateCcw } from 'lucide-react';
-import { FIRESTORE_QUOTA_UPGRADE_URL } from '../services/firebase';
+import { AlertTriangle, RotateCcw } from 'lucide-react';
 
 interface State {
   hasError: boolean;
@@ -29,19 +28,8 @@ export class ErrorBoundary extends React.Component<
 
   render() {
     if (this.state.hasError) {
-      let friendly = this.state.errorMessage;
-      let isQuota = friendly.toLowerCase().includes('quota');
-      try {
-        const parsed = JSON.parse(this.state.errorMessage);
-        if (parsed && parsed.error) {
-          isQuota = String(parsed.error).toLowerCase().includes('quota');
-          friendly = isQuota
-            ? 'Daily Firestore free-tier quota has been reached. Quota resets daily at midnight Pacific Time, or you can upgrade the database plan.'
-            : `Database sync error (${parsed.operationType || 'read/write'}): ${parsed.error}`;
-        }
-      } catch {
-        // non-JSON message
-      }
+      const friendly =
+        this.state.errorMessage || 'An unexpected error occurred while updating the screen.';
 
       return (
         <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
@@ -49,23 +37,10 @@ export class ErrorBoundary extends React.Component<
             <div className="flex items-center gap-3 text-red-600">
               <AlertTriangle className="h-6 w-6 shrink-0" />
               <h2 className="text-lg font-bold text-slate-900">
-                {isQuota ? 'Database Daily Quota Reached' : 'Unable to Complete Action'}
+                Unable to Complete Action
               </h2>
             </div>
-            <p className="text-sm text-slate-600 break-words">
-              {friendly}
-            </p>
-            {isQuota && (
-              <a
-                href={FIRESTORE_QUOTA_UPGRADE_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex w-full min-h-[44px] items-center justify-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100"
-              >
-                <ExternalLink className="h-4 w-4" />
-                Open Firebase Quota &amp; Upgrade Settings
-              </a>
-            )}
+            <p className="text-sm text-slate-600 break-words">{friendly}</p>
             <button
               type="button"
               onClick={() => window.location.reload()}

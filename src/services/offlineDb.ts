@@ -316,6 +316,47 @@ export async function removeAppState(key: string): Promise<void> {
   await db.delete('app_state', key);
 }
 
+export async function isCacheFresh(key: string, ttlMs: number): Promise<boolean> {
+  try {
+    const raw = await getAppState(key);
+    if (!raw) return false;
+    const ts = Number(raw);
+    return Number.isFinite(ts) && Date.now() - ts < ttlMs;
+  } catch {
+    return false;
+  }
+}
+
+export async function markCacheFresh(key: string): Promise<void> {
+  try {
+    await setAppState(key, String(Date.now()));
+  } catch {
+    // ignore cache timestamp errors
+  }
+}
+
+export async function invalidateCacheKey(key: string): Promise<void> {
+  try {
+    await removeAppState(key);
+  } catch {
+    // ignore cache invalidation errors
+  }
+}
+
+export async function invalidateCachePrefix(prefix: string): Promise<void> {
+  try {
+    const db = await getDb();
+    const keys = await db.getAllKeys('app_state');
+    for (const k of keys) {
+      if (typeof k === 'string' && k.startsWith(prefix)) {
+        await db.delete('app_state', k);
+      }
+    }
+  } catch {
+    // ignore cache invalidation errors
+  }
+}
+
 // ---------- Factory Offline Store Helpers ----------
 
 export async function saveFactoryDraft(draft: FactoryDepartmentDraft): Promise<void> {

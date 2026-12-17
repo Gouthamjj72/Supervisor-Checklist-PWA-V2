@@ -1,17 +1,4 @@
 import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import {
   EditHistoryEntry,
   InspectionSessionRecord,
   IssueTargetKind,
@@ -21,42 +8,97 @@ import {
   ShopComplaintRecord,
 } from '../types/audit';
 import { computeSessionSummary } from '../utils/sessionDiff';
+import { openIssuesDriveFileName, sessionDriveFileName } from './auditService';
+import {
+  DEFAULT_DRIVE_PAGE_SIZE,
+  DriveFileMeta,
+  isDriveAuthError,
+  listDriveFilesPaginated,
+  MAX_DRIVE_PAGE_SIZE,
+  readDriveJsonByName,
+  readDriveJsonFile,
+  upsertDriveJsonFile,
+} from './driveStorageService';
 import {
   auth,
-  db,
-  handleFirestoreError,
-  isQuotaExceededError,
+  hasDriveAccess,
   isTransientOfflineError,
-  OperationType,
-  reportQuotaExceeded,
 } from './firebase';
 import {
   getAllLocalManagerResolutions,
   getAllLocalOpenIssues,
   getAllLocalSessionsByOutlet,
   getAllLocalShopComplaints,
+  getAppState,
   getCachedOpenIssues,
   getLocalManagerResolutionsByOutlet,
   getLocalShopComplaintsByOutlet,
+  invalidateCacheKey,
+  invalidateCachePrefix,
+  isCacheFresh,
+  markCacheFresh,
   queueSessionForSync,
   saveCachedOpenIssues,
   saveLocalManagerResolution,
   saveLocalSession,
   saveLocalShopComplaint,
+  setAppState,
 } from './offlineDb';
 
-function tsToIso(val: unknown, fallback: string): string {
-  if (val instanceof Timestamp) {
-    return val.toDate().toISOString();
+const MANAGER_CACHE_TTL_MS = 3 * 60 * 1000;
+
+export function resolutionDriveFileName(outletId: string, id: string): string {
+  return `mgr_res__${outletId}__${id}.json`;
+}
+
+export function complaintDriveFileName(outletId: string, id: string): string {
+  return `complaint__${outletId}__${id}.json`;
+}
+
+async function shouldDownloadDriveFile(
+  file: DriveFileMeta,
+  hasLocalRecord: boolean,
+  forceRefresh = false
+): Promise<boolean> {
+  if (forceRefresh || !hasLocalRecord) return true;
+  if (!file.modifiedTime) return true;
+  const knownMod = await getAppState(`drive_mod_${file.id}`);
+  return knownMod !== file.modifiedTime;
+}
+
+async function rememberDriveFileModified(file: DriveFileMeta): Promise<void> {
+  if (file.modifiedTime) {
+    await setAppState(`drive_mod_${file.id}`, file.modifiedTime);
   }
-  if (typeof val === 'string') return val;
-  return fallback;
 }
 
 function getCutoffDateString(daysAgo: number): string {
   const d = new Date();
   d.setDate(d.getDate() - daysAgo);
   return d.toISOString().slice(0, 10);
+}
+
+function buildDateModifiedWindow(dateFilter?: string): {
+  modifiedAfterIso?: string;
+  modifiedBeforeIso?: string;
+} {
+  const clean = dateFilter?.trim();
+  if (!clean || !/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return {};
+  }
+  const base = new Date(`${clean}T00:00:00.000Z`);
+  if (Number.isNaN(base.getTime())) return {};
+  const start = new Date(base.getTime() - 24 * 60 * 60 * 1000);
+  const end = new Date(base.getTime() + 48 * 60 * 60 * 1000);
+  return {
+    modifiedAfterIso: start.toISOString(),
+    modifiedBeforeIso: end.toISOString(),
+  };
+}
+
+export interface PaginatedListResult<T> {
+  items: T[];
+  nextPageToken: string | null;
 }
 
 function cleanPhotoEvidences(list?: PhotoEvidence[]): PhotoEvidence[] {
@@ -76,10 +118,13 @@ function cleanPhotoEvidences(list?: PhotoEvidence[]): PhotoEvidence[] {
     }));
 }
 
-function mapDocToSession(id: string, data: Record<string, unknown>): InspectionSessionRecord {
+function normalizeSession(
+  data: Partial<InspectionSessionRecord>,
+  fallbackId = ''
+): InspectionSessionRecord {
   const originalIso = String(data.originalSubmittedAtIso || new Date().toISOString());
   return {
-    id,
+    id: String(data.id || fallbackId),
     inspectionDate: String(data.inspectionDate || ''),
     outletId: String(data.outletId || ''),
     outletName: String(data.outletName || ''),
@@ -89,7 +134,7 @@ function mapDocToSession(id: string, data: Record<string, unknown>): InspectionS
     supervisorEmail: String(data.supervisorEmail || ''),
     status: data.status === 'reopened' ? 'reopened' : 'locked',
     originalSubmittedAtIso: originalIso,
-    updatedAtIso: tsToIso(data.updatedAt, originalIso),
+    updatedAtIso: String(data.updatedAtIso || originalIso),
     checklistItems: Array.isArray(data.checklistItems) ? data.checklistItems : [],
     appliances: Array.isArray(data.appliances) ? data.appliances : [],
     containers: Array.isArray(data.containers) ? data.containers : [],
@@ -113,13 +158,13 @@ function mapDocToSession(id: string, data: Record<string, unknown>): InspectionS
   };
 }
 
-function mapDocToResolution(
-  id: string,
-  data: Record<string, unknown>
+function normalizeResolution(
+  data: Partial<ManagerWorkResolution>,
+  fallbackId = ''
 ): ManagerWorkResolution {
   const resolvedIso = String(data.resolvedAtIso || new Date().toISOString());
   return {
-    id,
+    id: String(data.id || fallbackId),
     outletId: String(data.outletId || ''),
     outletName: String(data.outletName || ''),
     issueKind: (data.issueKind as IssueTargetKind) || 'checklist',
@@ -139,13 +184,13 @@ function mapDocToResolution(
   };
 }
 
-function mapDocToComplaint(
-  id: string,
-  data: Record<string, unknown>
+function normalizeComplaint(
+  data: Partial<ShopComplaintRecord>,
+  fallbackId = ''
 ): ShopComplaintRecord {
   const createdIso = String(data.createdAtIso || new Date().toISOString());
   return {
-    id,
+    id: String(data.id || fallbackId),
     outletId: String(data.outletId || ''),
     outletName: String(data.outletName || ''),
     title: String(data.title || ''),
@@ -169,129 +214,295 @@ function mapDocToComplaint(
   };
 }
 
-export async function loadOutletSessionsForManager(
-  outletId: string
-): Promise<InspectionSessionRecord[]> {
+export async function loadOutletSessionsForManagerPage(params: {
+  outletId: string;
+  dateFilter?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedListResult<InspectionSessionRecord>> {
+  const {
+    outletId,
+    dateFilter,
+    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageToken = null,
+    forceRefresh = false,
+  } = params;
+  const cleanDate = dateFilter?.trim() || '';
+
   let localRows: InspectionSessionRecord[] = [];
   try {
     localRows = await getAllLocalSessionsByOutlet(outletId);
+    if (cleanDate) {
+      localRows = localRows.filter((r) => r.inspectionDate === cleanDate);
+    }
   } catch {
     localRows = [];
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = `mgr_sessions_${outletId}_${cleanDate || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  const skipCloud =
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const recentCutoff = getCutoffDateString(21);
-      const q = query(
-        collection(db, 'inspection_sessions'),
-        where('outletId', '==', outletId),
-        limit(40)
-      );
-      const snap = await getDocs(q);
-      const remote = snap.docs
-        .map((d) => mapDocToSession(d.id, d.data()))
-        .filter((s) => s.inspectionDate >= recentCutoff);
-      for (const s of remote) {
-        await saveLocalSession(s);
-      }
+      const recentCutoff = getCutoffDateString(7);
+      const { files, nextPageToken } = await listDriveFilesPaginated({
+        namePrefix: cleanDate ? `session__${cleanDate}__` : 'session__',
+        nameContains: `__${outletId}__`,
+        pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
+        pageToken,
+      });
+
       const map = new Map<string, InspectionSessionRecord>();
       localRows.forEach((r) => map.set(r.id, r));
-      remote.forEach((r) => map.set(r.id, r));
-      return Array.from(map.values()).sort(
-        (a, b) =>
-          b.inspectionDate.localeCompare(a.inspectionDate) ||
-          b.batchType.localeCompare(a.batchType)
-      );
+
+      for (const file of files) {
+        const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
+        const existing = map.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readDriveJsonFile<Partial<InspectionSessionRecord>>(file.id);
+          const norm = normalizeSession(remote, expectedId);
+          if (cleanDate ? norm.inspectionDate === cleanDate : norm.inspectionDate >= recentCutoff) {
+            await saveLocalSession(norm);
+            await rememberDriveFileModified(file);
+            map.set(norm.id, norm);
+          }
+        }
+      }
+
+      if (!pageToken) {
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+      }
+      const items = Array.from(map.values())
+        .filter((r) => !cleanDate || r.inspectionDate === cleanDate)
+        .sort(
+          (a, b) =>
+            b.inspectionDate.localeCompare(a.inspectionDate) ||
+            b.batchType.localeCompare(a.batchType)
+        );
+      return { items, nextPageToken };
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not load sessions for manager; using local cache:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load sessions for manager from Google Drive:', error);
       }
     }
   }
 
-  return localRows;
+  return { items: localRows, nextPageToken: null };
 }
 
-export async function loadManagerResolutions(
-  outletId: string
-): Promise<ManagerWorkResolution[]> {
+export async function loadOutletSessionsForManager(
+  outletId: string,
+  options?: { forceRefresh?: boolean; dateFilter?: string }
+): Promise<InspectionSessionRecord[]> {
+  const { items } = await loadOutletSessionsForManagerPage({
+    outletId,
+    dateFilter: options?.dateFilter,
+    forceRefresh: options?.forceRefresh,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+  });
+  return items;
+}
+
+export async function loadManagerResolutionsPage(params: {
+  outletId: string;
+  dateFilter?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedListResult<ManagerWorkResolution>> {
+  const {
+    outletId,
+    dateFilter,
+    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageToken = null,
+    forceRefresh = false,
+  } = params;
+  const cleanDate = dateFilter?.trim() || '';
+
   let localRows: ManagerWorkResolution[] = [];
   try {
     localRows = await getLocalManagerResolutionsByOutlet(outletId);
+    if (cleanDate) {
+      localRows = localRows.filter(
+        (r) => r.resolvedAtIso.slice(0, 10) === cleanDate || r.reportedDate === cleanDate
+      );
+    }
   } catch {
     localRows = [];
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = `mgr_res_${outletId}_${cleanDate || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  const skipCloud =
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const q = query(
-        collection(db, 'manager_resolutions'),
-        where('outletId', '==', outletId),
-        limit(40)
-      );
-      const snap = await getDocs(q);
-      const remote = snap.docs.map((d) => mapDocToResolution(d.id, d.data()));
-      for (const r of remote) {
-        await saveLocalManagerResolution(r);
-      }
+      const windowBounds = buildDateModifiedWindow(cleanDate);
+      const { files, nextPageToken } = await listDriveFilesPaginated({
+        namePrefix: `mgr_res__${outletId}__`,
+        ...windowBounds,
+        pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
+        pageToken,
+      });
+
       const map = new Map<string, ManagerWorkResolution>();
       localRows.forEach((r) => map.set(r.id, r));
-      remote.forEach((r) => map.set(r.id, r));
-      return Array.from(map.values()).sort((a, b) =>
-        b.resolvedAtIso.localeCompare(a.resolvedAtIso)
-      );
+
+      for (const file of files) {
+        const parts = file.name.replace(/\.json$/, '').split('__');
+        const expectedId = parts.slice(2).join('__');
+        const existing = map.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readDriveJsonFile<Partial<ManagerWorkResolution>>(file.id);
+          const norm = normalizeResolution(remote, expectedId);
+          await saveLocalManagerResolution(norm);
+          await rememberDriveFileModified(file);
+          map.set(norm.id, norm);
+        }
+      }
+
+      if (!pageToken) {
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+      }
+      const items = Array.from(map.values())
+        .filter(
+          (r) =>
+            !cleanDate ||
+            r.resolvedAtIso.slice(0, 10) === cleanDate ||
+            r.reportedDate === cleanDate
+        )
+        .sort((a, b) => b.resolvedAtIso.localeCompare(a.resolvedAtIso));
+      return { items, nextPageToken };
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not fetch manager resolutions:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not fetch manager resolutions from Google Drive:', error);
       }
     }
   }
 
-  return localRows;
+  return { items: localRows, nextPageToken: null };
 }
 
-export async function loadShopComplaints(
-  outletId: string
-): Promise<ShopComplaintRecord[]> {
+export async function loadManagerResolutions(
+  outletId: string,
+  options?: { forceRefresh?: boolean; dateFilter?: string }
+): Promise<ManagerWorkResolution[]> {
+  const { items } = await loadManagerResolutionsPage({
+    outletId,
+    dateFilter: options?.dateFilter,
+    forceRefresh: options?.forceRefresh,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+  });
+  return items;
+}
+
+export async function loadShopComplaintsPage(params: {
+  outletId: string;
+  dateFilter?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedListResult<ShopComplaintRecord>> {
+  const {
+    outletId,
+    dateFilter,
+    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageToken = null,
+    forceRefresh = false,
+  } = params;
+  const cleanDate = dateFilter?.trim() || '';
+
   let localRows: ShopComplaintRecord[] = [];
   try {
     localRows = await getLocalShopComplaintsByOutlet(outletId);
+    if (cleanDate) {
+      localRows = localRows.filter((c) => c.createdAtIso.slice(0, 10) === cleanDate);
+    }
   } catch {
     localRows = [];
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = `mgr_cmp_${outletId}_${cleanDate || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  const skipCloud =
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const q = query(
-        collection(db, 'shop_complaints'),
-        where('outletId', '==', outletId),
-        limit(40)
-      );
-      const snap = await getDocs(q);
-      const remote = snap.docs.map((d) => mapDocToComplaint(d.id, d.data()));
-      for (const c of remote) {
-        await saveLocalShopComplaint(c);
-      }
+      const windowBounds = buildDateModifiedWindow(cleanDate);
+      const { files, nextPageToken } = await listDriveFilesPaginated({
+        namePrefix: `complaint__${outletId}__`,
+        ...windowBounds,
+        pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
+        pageToken,
+      });
+
       const map = new Map<string, ShopComplaintRecord>();
       localRows.forEach((c) => map.set(c.id, c));
-      remote.forEach((c) => map.set(c.id, c));
-      return Array.from(map.values()).sort((a, b) =>
-        b.createdAtIso.localeCompare(a.createdAtIso)
-      );
+
+      for (const file of files) {
+        const parts = file.name.replace(/\.json$/, '').split('__');
+        const expectedId = parts.slice(2).join('__');
+        const existing = map.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readDriveJsonFile<Partial<ShopComplaintRecord>>(file.id);
+          const norm = normalizeComplaint(remote, expectedId);
+          await saveLocalShopComplaint(norm);
+          await rememberDriveFileModified(file);
+          map.set(norm.id, norm);
+        }
+      }
+
+      if (!pageToken) {
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+      }
+      const items = Array.from(map.values())
+        .filter((c) => !cleanDate || c.createdAtIso.slice(0, 10) === cleanDate)
+        .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+      return { items, nextPageToken };
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not fetch shop complaints:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not fetch shop complaints from Google Drive:', error);
       }
     }
   }
 
-  return localRows;
+  return { items: localRows, nextPageToken: null };
+}
+
+export async function loadShopComplaints(
+  outletId: string,
+  options?: { forceRefresh?: boolean; dateFilter?: string }
+): Promise<ShopComplaintRecord[]> {
+  const { items } = await loadShopComplaintsPage({
+    outletId,
+    dateFilter: options?.dateFilter,
+    forceRefresh: options?.forceRefresh,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+  });
+  return items;
 }
 
 export async function resolveOutletIssueAsWorkDone(params: {
@@ -337,6 +548,7 @@ export async function resolveOutletIssueAsWorkDone(params: {
   const cleanPhotos = cleanPhotoEvidences(photoEvidences);
   const resId = `res-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
+  const canSyncCloud = navigator.onLine && hasDriveAccess();
   const resolution: ManagerWorkResolution = {
     id: resId,
     outletId,
@@ -352,38 +564,27 @@ export async function resolveOutletIssueAsWorkDone(params: {
     managerName: managerName.trim() || 'Manager',
     managerEmail: managerEmail || auth.currentUser.email || '',
     resolvedAtIso: nowIso,
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalManagerResolution(resolution);
+  await invalidateCachePrefix(`mgr_res_${outletId}_`);
+  await invalidateCachePrefix('admin_mgr_res_');
 
-  // 1) Write permanent manager resolution log
-  if (navigator.onLine) {
-    const resPath = `manager_resolutions/${resId}`;
+  // 1) Save permanent manager resolution log to Google Drive
+  if (canSyncCloud) {
     try {
-      await setDoc(doc(db, 'manager_resolutions', resId), {
-        id: resolution.id,
-        outletId: resolution.outletId,
-        outletName: resolution.outletName,
-        issueKind: resolution.issueKind,
-        issueTitle: resolution.issueTitle,
-        originalFailDetails: resolution.originalFailDetails,
-        reportedDate: resolution.reportedDate,
-        workDoneSummary: resolution.workDoneSummary,
-        managerNotes: resolution.managerNotes,
-        photoEvidences: resolution.photoEvidences,
-        managerUid: resolution.managerUid,
-        managerName: resolution.managerName,
-        managerEmail: resolution.managerEmail,
-        resolvedAtIso: resolution.resolvedAtIso,
-        createdAt: serverTimestamp(),
-      });
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        handleFirestoreError(error, OperationType.CREATE, resPath);
-      }
+      const file = await upsertDriveJsonFile(
+        resolutionDriveFileName(outletId, resId),
+        { ...resolution, syncStatus: 'synced' },
+        {
+          kind: 'manager_resolution',
+          outletId,
+        }
+      );
+      await rememberDriveFileModified(file);
+    } catch {
+      await saveLocalManagerResolution({ ...resolution, syncStatus: 'pending_sync' });
     }
   }
 
@@ -469,34 +670,33 @@ export async function resolveOutletIssueAsWorkDone(params: {
       containers: nextContainers,
       summary: nextSummary,
       editHistory: nextEditHistory,
+      syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
     };
 
     await saveLocalSession(updatedSession);
+    await invalidateCachePrefix(`admin_date_${updatedSession.inspectionDate}_`);
     updatedSessions.push(updatedSession);
 
-    if (navigator.onLine) {
-      const sPath = `inspection_sessions/${session.id}`;
+    if (canSyncCloud) {
       try {
-        await updateDoc(doc(db, 'inspection_sessions', session.id), {
-          updatedAt: serverTimestamp(),
-          checklistItems: nextChecklist,
-          appliances: nextAppliances,
-          containers: nextContainers,
-          summary: nextSummary,
-          editHistory: nextEditHistory,
-        });
-      } catch (error) {
+        const file = await upsertDriveJsonFile(
+          sessionDriveFileName(session.id),
+          { ...updatedSession, syncStatus: 'synced' },
+          {
+            kind: 'inspection_session',
+            inspectionDate: updatedSession.inspectionDate,
+            outletId: updatedSession.outletId,
+            supervisorUid: updatedSession.supervisorUid,
+          }
+        );
+        await rememberDriveFileModified(file);
+      } catch {
         const pendingCopy: InspectionSessionRecord = {
           ...updatedSession,
           syncStatus: 'pending_sync',
         };
         await saveLocalSession(pendingCopy);
         await queueSessionForSync(pendingCopy);
-        if (isQuotaExceededError(error)) {
-          reportQuotaExceeded(true);
-        } else if (!isTransientOfflineError(error)) {
-          console.warn(`Could not replicate work-done onto session ${sPath}:`, error);
-        }
       }
     } else {
       const pendingCopy: InspectionSessionRecord = {
@@ -508,26 +708,31 @@ export async function resolveOutletIssueAsWorkDone(params: {
     }
   }
 
-  // 3) Clear resolved item from outlet_open_issues so it does NOT carry forward tomorrow
+  // 3) Clear resolved item from open_issues so it does NOT carry forward tomorrow
   const cachedOpen = await getCachedOpenIssues(outletId);
   let remoteOpen: OutletOpenIssues | null = null;
-  if (navigator.onLine) {
+  if (canSyncCloud) {
     try {
-      const snap = await getDoc(doc(db, 'outlet_open_issues', outletId));
-      if (snap.exists()) {
-        const d = snap.data();
+      const found = await readDriveJsonByName<OutletOpenIssues>(
+        openIssuesDriveFileName(outletId)
+      );
+      if (found) {
         remoteOpen = {
           outletId,
-          updatedAtIso: tsToIso(d.updatedAt, nowIso),
-          openChecklistItems: Array.isArray(d.openChecklistItems)
-            ? d.openChecklistItems
+          updatedAtIso: String(found.data.updatedAtIso || nowIso),
+          openChecklistItems: Array.isArray(found.data.openChecklistItems)
+            ? found.data.openChecklistItems
             : [],
-          openAppliances: Array.isArray(d.openAppliances) ? d.openAppliances : [],
-          openContainers: Array.isArray(d.openContainers) ? d.openContainers : [],
+          openAppliances: Array.isArray(found.data.openAppliances)
+            ? found.data.openAppliances
+            : [],
+          openContainers: Array.isArray(found.data.openContainers)
+            ? found.data.openContainers
+            : [],
         };
       }
-    } catch (error) {
-      if (isQuotaExceededError(error)) reportQuotaExceeded(true);
+    } catch {
+      // ignore remote open_issues fetch failure
     }
   }
 
@@ -558,21 +763,19 @@ export async function resolveOutletIssueAsWorkDone(params: {
   };
 
   await saveCachedOpenIssues(nextOpen);
+  await invalidateCacheKey(`open_issues_${outletId}_at`);
+  await invalidateCachePrefix(`mgr_sessions_${outletId}_`);
+  await invalidateCacheKey('admin_open_issues_at');
 
-  if (navigator.onLine) {
+  if (canSyncCloud) {
     try {
-      await setDoc(doc(db, 'outlet_open_issues', outletId), {
+      await upsertDriveJsonFile(openIssuesDriveFileName(outletId), nextOpen, {
+        kind: 'open_issues',
         outletId,
-        updatedAt: serverTimestamp(),
-        openChecklistItems: nextOpen.openChecklistItems,
-        openAppliances: nextOpen.openAppliances,
-        openContainers: nextOpen.openContainers,
       });
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not update outlet_open_issues after resolution:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not update open_issues on Google Drive after resolution:', error);
       }
     }
   }
@@ -604,6 +807,7 @@ export async function createShopComplaint(params: {
 
   const nowIso = new Date().toISOString();
   const id = `cmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const canSyncCloud = navigator.onLine && hasDriveAccess();
 
   const complaint: ShopComplaintRecord = {
     id,
@@ -620,40 +824,28 @@ export async function createShopComplaint(params: {
     createdAtIso: nowIso,
     workDoneNotes: '',
     workDonePhotos: [],
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalShopComplaint(complaint);
+  await invalidateCachePrefix(`mgr_cmp_${params.outletId}_`);
+  await invalidateCachePrefix('admin_shop_cmp_');
 
-  if (navigator.onLine) {
-    const path = `shop_complaints/${id}`;
+  if (canSyncCloud) {
     try {
-      await setDoc(doc(db, 'shop_complaints', id), {
-        id: complaint.id,
-        outletId: complaint.outletId,
-        outletName: complaint.outletName,
-        title: complaint.title,
-        category: complaint.category,
-        remarks: complaint.remarks,
-        photoEvidences: complaint.photoEvidences,
-        status: 'open',
-        createdByUid: complaint.createdByUid,
-        createdByName: complaint.createdByName,
-        createdByEmail: complaint.createdByEmail,
-        createdAtIso: complaint.createdAtIso,
-        workDoneNotes: '',
-        workDonePhotos: [],
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return { ...complaint, syncStatus: 'pending_sync' };
-      }
-      if (isTransientOfflineError(error)) {
-        return { ...complaint, syncStatus: 'pending_sync' };
-      }
-      handleFirestoreError(error, OperationType.CREATE, path);
+      const file = await upsertDriveJsonFile(
+        complaintDriveFileName(complaint.outletId, complaint.id),
+        { ...complaint, syncStatus: 'synced' },
+        {
+          kind: 'shop_complaint',
+          outletId: complaint.outletId,
+        }
+      );
+      await rememberDriveFileModified(file);
+    } catch {
+      const pending = { ...complaint, syncStatus: 'pending_sync' as const };
+      await saveLocalShopComplaint(pending);
+      return pending;
     }
   }
 
@@ -675,6 +867,7 @@ export async function resolveShopComplaint(params: {
   }
 
   const nowIso = new Date().toISOString();
+  const canSyncCloud = navigator.onLine && hasDriveAccess();
   const updated: ShopComplaintRecord = {
     ...params.complaint,
     status: 'work_done',
@@ -682,31 +875,28 @@ export async function resolveShopComplaint(params: {
     workDonePhotos: cleanPhotoEvidences(params.workDonePhotos),
     resolvedByName: params.resolvedByName.trim().slice(0, 100) || 'Manager',
     resolvedAtIso: nowIso,
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalShopComplaint(updated);
+  await invalidateCachePrefix(`mgr_cmp_${updated.outletId}_`);
+  await invalidateCachePrefix('admin_shop_cmp_');
 
-  if (navigator.onLine) {
-    const path = `shop_complaints/${updated.id}`;
+  if (canSyncCloud) {
     try {
-      await updateDoc(doc(db, 'shop_complaints', updated.id), {
-        status: 'work_done',
-        workDoneNotes: updated.workDoneNotes,
-        workDonePhotos: updated.workDonePhotos,
-        resolvedByName: updated.resolvedByName,
-        resolvedAtIso: updated.resolvedAtIso,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return { ...updated, syncStatus: 'pending_sync' };
-      }
-      if (isTransientOfflineError(error)) {
-        return { ...updated, syncStatus: 'pending_sync' };
-      }
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      const file = await upsertDriveJsonFile(
+        complaintDriveFileName(updated.outletId, updated.id),
+        { ...updated, syncStatus: 'synced' },
+        {
+          kind: 'shop_complaint',
+          outletId: updated.outletId,
+        }
+      );
+      await rememberDriveFileModified(file);
+    } catch {
+      const pending = { ...updated, syncStatus: 'pending_sync' as const };
+      await saveLocalShopComplaint(pending);
+      return pending;
     }
   }
 
@@ -715,134 +905,322 @@ export async function resolveShopComplaint(params: {
 
 // ---------- Admin Cross-Outlet Read-Only Tracking Loaders ----------
 
-export async function loadAllOpenIssuesForAdmin(): Promise<OutletOpenIssues[]> {
+export async function loadAllOpenIssuesForAdminPage(options?: {
+  outletId?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedListResult<OutletOpenIssues>> {
+  const outletId = options?.outletId && options.outletId !== 'all' ? options.outletId : '';
+  const pageSize = Math.min(MAX_DRIVE_PAGE_SIZE, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE);
+  const pageToken = options?.pageToken ?? null;
+  const forceRefresh = Boolean(options?.forceRefresh);
+
   let localRows: OutletOpenIssues[] = [];
   try {
-    localRows = await getAllLocalOpenIssues();
+    if (outletId) {
+      const one = await getCachedOpenIssues(outletId);
+      localRows = one ? [one] : [];
+    } else {
+      localRows = await getAllLocalOpenIssues();
+    }
   } catch {
     localRows = [];
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = outletId ? `open_issues_${outletId}_at` : 'admin_open_issues_at';
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  const skipCloud =
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const q = query(
-        collection(db, 'outlet_open_issues'),
-        where('outletId', '!=', ''),
-        limit(50)
-      );
-      const snap = await getDocs(q);
-      const remote: OutletOpenIssues[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          outletId: String(data.outletId || d.id),
-          updatedAtIso: tsToIso(data.updatedAt, new Date().toISOString()),
-          openChecklistItems: Array.isArray(data.openChecklistItems)
-            ? data.openChecklistItems
+      if (outletId) {
+        const remote = await readDriveJsonByName<Partial<OutletOpenIssues>>(
+          openIssuesDriveFileName(outletId)
+        );
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+        if (!remote) {
+          return { items: localRows, nextPageToken: null };
+        }
+        const parsed: OutletOpenIssues = {
+          outletId: String(remote.data.outletId || outletId),
+          updatedAtIso: String(remote.data.updatedAtIso || new Date().toISOString()),
+          openChecklistItems: Array.isArray(remote.data.openChecklistItems)
+            ? remote.data.openChecklistItems
             : [],
-          openAppliances: Array.isArray(data.openAppliances)
-            ? data.openAppliances
+          openAppliances: Array.isArray(remote.data.openAppliances)
+            ? remote.data.openAppliances
             : [],
-          openContainers: Array.isArray(data.openContainers)
-            ? data.openContainers
+          openContainers: Array.isArray(remote.data.openContainers)
+            ? remote.data.openContainers
             : [],
         };
-      });
-      for (const row of remote) {
-        await saveCachedOpenIssues(row);
+        await saveCachedOpenIssues(parsed);
+        await rememberDriveFileModified(remote.file);
+        return { items: [parsed], nextPageToken: null };
       }
+
+      const { files, nextPageToken } = await listDriveFilesPaginated({
+        namePrefix: 'open_issues__',
+        pageSize,
+        pageToken,
+      });
+
       const map = new Map<string, OutletOpenIssues>();
       localRows.forEach((r) => map.set(r.outletId, r));
-      remote.forEach((r) => map.set(r.outletId, r));
-      return Array.from(map.values());
+
+      for (const file of files) {
+        const expectedOutletId = file.name
+          .replace(/^open_issues__/, '')
+          .replace(/\.json$/, '');
+        const existing = map.get(expectedOutletId);
+        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+          const data = await readDriveJsonFile<Partial<OutletOpenIssues>>(file.id);
+          const parsed: OutletOpenIssues = {
+            outletId: String(data.outletId || expectedOutletId),
+            updatedAtIso: String(data.updatedAtIso || new Date().toISOString()),
+            openChecklistItems: Array.isArray(data.openChecklistItems)
+              ? data.openChecklistItems
+              : [],
+            openAppliances: Array.isArray(data.openAppliances)
+              ? data.openAppliances
+              : [],
+            openContainers: Array.isArray(data.openContainers)
+              ? data.openContainers
+              : [],
+          };
+          await saveCachedOpenIssues(parsed);
+          await rememberDriveFileModified(file);
+          map.set(parsed.outletId, parsed);
+        }
+      }
+
+      if (!pageToken) {
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+      }
+      return { items: Array.from(map.values()), nextPageToken };
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not load all outlet open issues for admin:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load all outlet open issues from Google Drive:', error);
       }
     }
   }
 
-  return localRows;
+  return { items: localRows, nextPageToken: null };
 }
 
-export async function loadAllManagerResolutionsForAdmin(): Promise<
-  ManagerWorkResolution[]
-> {
+export async function loadAllOpenIssuesForAdmin(options?: {
+  forceRefresh?: boolean;
+  outletId?: string;
+}): Promise<OutletOpenIssues[]> {
+  const { items } = await loadAllOpenIssuesForAdminPage({
+    outletId: options?.outletId,
+    forceRefresh: options?.forceRefresh,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+  });
+  return items;
+}
+
+export async function loadAllManagerResolutionsForAdminPage(options?: {
+  outletId?: string;
+  dateFilter?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedListResult<ManagerWorkResolution>> {
+  const outletId = options?.outletId && options.outletId !== 'all' ? options.outletId : '';
+  const cleanDate = options?.dateFilter?.trim() || '';
+  const pageSize = Math.min(MAX_DRIVE_PAGE_SIZE, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE);
+  const pageToken = options?.pageToken ?? null;
+  const forceRefresh = Boolean(options?.forceRefresh);
+
   let localRows: ManagerWorkResolution[] = [];
   try {
-    localRows = await getAllLocalManagerResolutions();
+    localRows = outletId
+      ? await getLocalManagerResolutionsByOutlet(outletId)
+      : await getAllLocalManagerResolutions();
+    if (cleanDate) {
+      localRows = localRows.filter(
+        (r) => r.resolvedAtIso.slice(0, 10) === cleanDate || r.reportedDate === cleanDate
+      );
+    }
   } catch {
     localRows = [];
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = `admin_mgr_res_${outletId || 'all'}_${cleanDate || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  const skipCloud =
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const q = query(
-        collection(db, 'manager_resolutions'),
-        where('outletId', '!=', ''),
-        limit(50)
-      );
-      const snap = await getDocs(q);
-      const remote = snap.docs.map((d) => mapDocToResolution(d.id, d.data()));
-      for (const r of remote) {
-        await saveLocalManagerResolution(r);
-      }
+      const windowBounds = buildDateModifiedWindow(cleanDate);
+      const { files, nextPageToken } = await listDriveFilesPaginated({
+        namePrefix: outletId ? `mgr_res__${outletId}__` : 'mgr_res__',
+        ...windowBounds,
+        pageSize,
+        pageToken,
+      });
+
       const map = new Map<string, ManagerWorkResolution>();
       localRows.forEach((r) => map.set(r.id, r));
-      remote.forEach((r) => map.set(r.id, r));
-      return Array.from(map.values()).sort((a, b) =>
-        b.resolvedAtIso.localeCompare(a.resolvedAtIso)
-      );
+
+      for (const file of files) {
+        const parts = file.name.replace(/\.json$/, '').split('__');
+        const expectedId = parts.slice(2).join('__');
+        const existing = map.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readDriveJsonFile<Partial<ManagerWorkResolution>>(file.id);
+          const norm = normalizeResolution(remote, expectedId);
+          await saveLocalManagerResolution(norm);
+          await rememberDriveFileModified(file);
+          map.set(norm.id, norm);
+        }
+      }
+
+      if (!pageToken) {
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+      }
+      const items = Array.from(map.values())
+        .filter(
+          (r) =>
+            (!outletId || r.outletId === outletId) &&
+            (!cleanDate ||
+              r.resolvedAtIso.slice(0, 10) === cleanDate ||
+              r.reportedDate === cleanDate)
+        )
+        .sort((a, b) => b.resolvedAtIso.localeCompare(a.resolvedAtIso));
+      return { items, nextPageToken };
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not load all manager resolutions for admin:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load all manager resolutions from Google Drive:', error);
       }
     }
   }
 
-  return localRows;
+  return { items: localRows, nextPageToken: null };
 }
 
-export async function loadAllShopComplaintsForAdmin(): Promise<
-  ShopComplaintRecord[]
-> {
+export async function loadAllManagerResolutionsForAdmin(options?: {
+  forceRefresh?: boolean;
+  outletId?: string;
+  dateFilter?: string;
+}): Promise<ManagerWorkResolution[]> {
+  const { items } = await loadAllManagerResolutionsForAdminPage({
+    outletId: options?.outletId,
+    dateFilter: options?.dateFilter,
+    forceRefresh: options?.forceRefresh,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+  });
+  return items;
+}
+
+export async function loadAllShopComplaintsForAdminPage(options?: {
+  outletId?: string;
+  dateFilter?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedListResult<ShopComplaintRecord>> {
+  const outletId = options?.outletId && options.outletId !== 'all' ? options.outletId : '';
+  const cleanDate = options?.dateFilter?.trim() || '';
+  const pageSize = Math.min(MAX_DRIVE_PAGE_SIZE, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE);
+  const pageToken = options?.pageToken ?? null;
+  const forceRefresh = Boolean(options?.forceRefresh);
+
   let localRows: ShopComplaintRecord[] = [];
   try {
-    localRows = await getAllLocalShopComplaints();
+    localRows = outletId
+      ? await getLocalShopComplaintsByOutlet(outletId)
+      : await getAllLocalShopComplaints();
+    if (cleanDate) {
+      localRows = localRows.filter((c) => c.createdAtIso.slice(0, 10) === cleanDate);
+    }
   } catch {
     localRows = [];
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = `admin_shop_cmp_${outletId || 'all'}_${cleanDate || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  const skipCloud =
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const q = query(
-        collection(db, 'shop_complaints'),
-        where('outletId', '!=', ''),
-        limit(50)
-      );
-      const snap = await getDocs(q);
-      const remote = snap.docs.map((d) => mapDocToComplaint(d.id, d.data()));
-      for (const c of remote) {
-        await saveLocalShopComplaint(c);
-      }
+      const windowBounds = buildDateModifiedWindow(cleanDate);
+      const { files, nextPageToken } = await listDriveFilesPaginated({
+        namePrefix: outletId ? `complaint__${outletId}__` : 'complaint__',
+        ...windowBounds,
+        pageSize,
+        pageToken,
+      });
+
       const map = new Map<string, ShopComplaintRecord>();
       localRows.forEach((c) => map.set(c.id, c));
-      remote.forEach((c) => map.set(c.id, c));
-      return Array.from(map.values()).sort((a, b) =>
-        b.createdAtIso.localeCompare(a.createdAtIso)
-      );
+
+      for (const file of files) {
+        const parts = file.name.replace(/\.json$/, '').split('__');
+        const expectedId = parts.slice(2).join('__');
+        const existing = map.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readDriveJsonFile<Partial<ShopComplaintRecord>>(file.id);
+          const norm = normalizeComplaint(remote, expectedId);
+          await saveLocalShopComplaint(norm);
+          await rememberDriveFileModified(file);
+          map.set(norm.id, norm);
+        }
+      }
+
+      if (!pageToken) {
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+      }
+      const items = Array.from(map.values())
+        .filter(
+          (c) =>
+            (!outletId || c.outletId === outletId) &&
+            (!cleanDate || c.createdAtIso.slice(0, 10) === cleanDate)
+        )
+        .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+      return { items, nextPageToken };
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not load all shop complaints for admin:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load all shop complaints from Google Drive:', error);
       }
     }
   }
 
-  return localRows;
+  return { items: localRows, nextPageToken: null };
 }
 
+export async function loadAllShopComplaintsForAdmin(options?: {
+  forceRefresh?: boolean;
+  outletId?: string;
+  dateFilter?: string;
+}): Promise<ShopComplaintRecord[]> {
+  const { items } = await loadAllShopComplaintsForAdminPage({
+    outletId: options?.outletId,
+    dateFilter: options?.dateFilter,
+    forceRefresh: options?.forceRefresh,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+  });
+  return items;
+}

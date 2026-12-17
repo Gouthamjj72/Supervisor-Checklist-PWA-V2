@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { signOut } from 'firebase/auth';
 import {
   AlertTriangle,
   BookOpen,
@@ -11,6 +10,7 @@ import {
   Lock,
   LogOut,
   Minus,
+  RefreshCw,
   Trash2,
   Unlock,
   WifiOff,
@@ -30,13 +30,16 @@ import {
   deleteSubmittedSession,
   drainPendingSyncQueue,
   editSubmittedSession,
+  loadSupervisorOutletSessionsPage,
   saveChecklistConfig,
   submitInspectionSession,
   subscribeChecklistConfig,
   subscribeOpenIssues,
-  subscribeSupervisorOutletSessions,
 } from '../services/auditService';
-import { auth } from '../services/firebase';
+import {
+  signOutGoogle,
+  subscribeDriveToken,
+} from '../services/firebase';
 import { getDraft, saveDraft } from '../services/offlineDb';
 import {
   AbsentStaffEntry,
@@ -60,6 +63,7 @@ import {
   slugifyId,
 } from '../utils/imageCompress';
 import { AssignedTasksBanner } from './AssignedTasksBanner';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import { ContainersSubChecklistModal } from './ContainersSubChecklistModal';
 import { EquipmentSubChecklistModal } from './EquipmentSubChecklistModal';
 import { GuideTourModal } from './GuideTourModal';
@@ -103,6 +107,9 @@ export const UserPortal: React.FC<UserPortalProps> = ({
 
   // Scoped submitted sessions (strictly supervisorUid + lockedOutlet.id)
   const [mySessions, setMySessions] = useState<InspectionSessionRecord[]>([]);
+  const [sessionsNextToken, setSessionsNextToken] = useState<string | null>(null);
+  const [loadingReports, setLoadingReports] = useState(false);
+  const [loadingMoreReports, setLoadingMoreReports] = useState(false);
   const [reportDate, setReportDate] = useState<string>(getTodayDateString);
 
   // Active inspection form state
@@ -131,35 +138,101 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   const [editReason, setEditReason] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<InspectionSessionRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [driveConnected, setDriveConnected] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    tone?: 'primary' | 'danger' | 'amber' | 'emerald';
+    run: () => Promise<void>;
+  } | null>(null);
   const draftDirtyRef = useRef(false);
   const validationRef = useRef<HTMLDivElement | null>(null);
 
   const sessionId = `${inspectionDate}__${lockedOutlet.id}__${batchType}`;
 
-  // Subscribe configs, open issues, and supervisor's scoped outlet sessions
   useEffect(() => {
+    return subscribeDriveToken(setDriveConnected);
+  }, []);
+
+  // Subscribe configs, open issues, and supervisor's scoped outlet sessions (limit 50 + pagination)
+  useEffect(() => {
+    let active = true;
     const unsubApp = subscribeChecklistConfig('appliances', setApplianceTemplates);
     const unsubCont = subscribeChecklistConfig('containers', setContainerTemplates);
     const unsubIssues = subscribeOpenIssues(lockedOutlet.id, setOpenIssues);
-    const unsubSessions = subscribeSupervisorOutletSessions(
-      supervisor.uid,
-      lockedOutlet.id,
-      setMySessions
-    );
+    loadSupervisorOutletSessionsPage({
+      supervisorUid: supervisor.uid,
+      outletId: lockedOutlet.id,
+      pageSize: 50,
+    }).then((res) => {
+      if (!active) return;
+      setMySessions(res.items);
+      setSessionsNextToken(res.nextPageToken);
+    });
     return () => {
+      active = false;
       unsubApp();
       unsubCont();
       unsubIssues();
-      unsubSessions();
     };
-  }, [supervisor.uid, lockedOutlet.id]);
+  }, [supervisor.uid, lockedOutlet.id, driveConnected]);
 
-  // Drain offline sync queue automatically when back online
+  const handleSyncReportDate = async () => {
+    setLoadingReports(true);
+    try {
+      const res = await loadSupervisorOutletSessionsPage({
+        supervisorUid: supervisor.uid,
+        outletId: lockedOutlet.id,
+        dateFilter: reportDate,
+        pageSize: 50,
+        forceRefresh: true,
+      });
+      setMySessions((prev) => {
+        const map = new Map(prev.map((s) => [s.id, s]));
+        res.items.forEach((s) => map.set(s.id, s));
+        return Array.from(map.values()).sort(
+          (a, b) =>
+            b.inspectionDate.localeCompare(a.inspectionDate) ||
+            b.batchType.localeCompare(a.batchType)
+        );
+      });
+    } finally {
+      setLoadingReports(false);
+    }
+  };
+
+  const handleLoadMoreReports = async () => {
+    if (!sessionsNextToken || loadingMoreReports) return;
+    setLoadingMoreReports(true);
+    try {
+      const res = await loadSupervisorOutletSessionsPage({
+        supervisorUid: supervisor.uid,
+        outletId: lockedOutlet.id,
+        pageSize: 50,
+        pageToken: sessionsNextToken,
+      });
+      setMySessions((prev) => {
+        const map = new Map(prev.map((s) => [s.id, s]));
+        res.items.forEach((s) => map.set(s.id, s));
+        return Array.from(map.values()).sort(
+          (a, b) =>
+            b.inspectionDate.localeCompare(a.inspectionDate) ||
+            b.batchType.localeCompare(a.batchType)
+        );
+      });
+      setSessionsNextToken(res.nextPageToken);
+    } finally {
+      setLoadingMoreReports(false);
+    }
+  };
+
+  // Drain offline sync queue automatically when online & Google Drive connected
   useEffect(() => {
-    if (isOnline) {
+    if (isOnline && driveConnected) {
       drainPendingSyncQueue().catch(console.error);
     }
-  }, [isOnline]);
+  }, [isOnline, driveConnected]);
 
   // Check if current date + outlet + batch already exists
   const existingSessionForSlot = useMemo(
@@ -482,63 +555,101 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   };
 
   const handleAddCustomAppliance = (name: string) => {
-    const id = `app-custom-${slugifyId(name)}-${Date.now()}`;
-    const nextList: ConfigListItem[] = [
-      ...applianceTemplates,
-      { id, name, isDefault: false },
-    ];
-    setApplianceTemplates(nextList);
-    saveChecklistConfig('appliances', nextList, supervisor.name, false).catch(
-      console.error
-    );
-    const nextApps: ApplianceEntry[] = [
-      ...appliances,
-      { id, name, isDefault: false, status: 'pending', remarks: '' },
-    ];
-    setAppliances(nextApps);
-    syncEquipmentParent(nextApps);
+    const clean = name.trim();
+    if (!clean) return;
+    setConfirmAction({
+      title: 'Add Appliance & Save to Google Drive?',
+      description: `Add "${clean}" to the shared Home Appliances checklist configuration in Google Drive for all outlets.`,
+      confirmLabel: 'Add & Save to Drive',
+      tone: 'primary',
+      run: async () => {
+        const id = `app-custom-${slugifyId(clean)}-${Date.now()}`;
+        const nextList: ConfigListItem[] = [
+          ...applianceTemplates,
+          { id, name: clean, isDefault: false },
+        ];
+        setApplianceTemplates(nextList);
+        saveChecklistConfig('appliances', nextList, supervisor.name, false).catch(
+          console.error
+        );
+        const nextApps: ApplianceEntry[] = [
+          ...appliances,
+          { id, name: clean, isDefault: false, status: 'pending', remarks: '' },
+        ];
+        setAppliances(nextApps);
+        syncEquipmentParent(nextApps);
+      },
+    });
   };
 
   const handleRemoveAppliance = (id: string) => {
     if (applianceTemplates.length <= 1) return;
-    const nextList = applianceTemplates.filter((a) => a.id !== id);
-    setApplianceTemplates(nextList);
-    saveChecklistConfig('appliances', nextList, supervisor.name, false).catch(
-      console.error
-    );
-    const nextApps = appliances.filter((a) => a.id !== id);
-    setAppliances(nextApps);
-    syncEquipmentParent(nextApps);
+    const target = applianceTemplates.find((a) => a.id === id);
+    setConfirmAction({
+      title: 'Remove Appliance from Google Drive Config?',
+      description: `Remove "${target?.name || id}" from the shared Home Appliances list in Google Drive.`,
+      confirmLabel: 'Remove & Update Drive',
+      tone: 'danger',
+      run: async () => {
+        const nextList = applianceTemplates.filter((a) => a.id !== id);
+        setApplianceTemplates(nextList);
+        saveChecklistConfig('appliances', nextList, supervisor.name, false).catch(
+          console.error
+        );
+        const nextApps = appliances.filter((a) => a.id !== id);
+        setAppliances(nextApps);
+        syncEquipmentParent(nextApps);
+      },
+    });
   };
 
   const handleAddCustomContainer = (name: string) => {
-    const id = `cont-custom-${slugifyId(name)}-${Date.now()}`;
-    const nextList: ConfigListItem[] = [
-      ...containerTemplates,
-      { id, name, isDefault: false },
-    ];
-    setContainerTemplates(nextList);
-    saveChecklistConfig('containers', nextList, supervisor.name, false).catch(
-      console.error
-    );
-    const nextConts: ContainerEntry[] = [
-      ...containers,
-      { id, name, isDefault: false, status: 'pending', remarks: '' },
-    ];
-    setContainers(nextConts);
-    syncContainersParent(nextConts);
+    const clean = name.trim();
+    if (!clean) return;
+    setConfirmAction({
+      title: 'Add Container & Save to Google Drive?',
+      description: `Add "${clean}" to the shared Food Storage & Containers checklist configuration in Google Drive.`,
+      confirmLabel: 'Add & Save to Drive',
+      tone: 'primary',
+      run: async () => {
+        const id = `cont-custom-${slugifyId(clean)}-${Date.now()}`;
+        const nextList: ConfigListItem[] = [
+          ...containerTemplates,
+          { id, name: clean, isDefault: false },
+        ];
+        setContainerTemplates(nextList);
+        saveChecklistConfig('containers', nextList, supervisor.name, false).catch(
+          console.error
+        );
+        const nextConts: ContainerEntry[] = [
+          ...containers,
+          { id, name: clean, isDefault: false, status: 'pending', remarks: '' },
+        ];
+        setContainers(nextConts);
+        syncContainersParent(nextConts);
+      },
+    });
   };
 
   const handleRemoveContainer = (id: string) => {
     if (containerTemplates.length <= 1) return;
-    const nextList = containerTemplates.filter((c) => c.id !== id);
-    setContainerTemplates(nextList);
-    saveChecklistConfig('containers', nextList, supervisor.name, false).catch(
-      console.error
-    );
-    const nextConts = containers.filter((c) => c.id !== id);
-    setContainers(nextConts);
-    syncContainersParent(nextConts);
+    const target = containerTemplates.find((c) => c.id === id);
+    setConfirmAction({
+      title: 'Remove Container from Google Drive Config?',
+      description: `Remove "${target?.name || id}" from the shared Food Storage & Containers list in Google Drive.`,
+      confirmLabel: 'Remove & Update Drive',
+      tone: 'danger',
+      run: async () => {
+        const nextList = containerTemplates.filter((c) => c.id !== id);
+        setContainerTemplates(nextList);
+        saveChecklistConfig('containers', nextList, supervisor.name, false).catch(
+          console.error
+        );
+        const nextConts = containers.filter((c) => c.id !== id);
+        setContainers(nextConts);
+        syncContainersParent(nextConts);
+      },
+    });
   };
 
   // Validate before Submit & Lock (or Save Edited Report)
@@ -689,20 +800,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     }
   };
 
-  const handleSubmitAndLock = async () => {
-    const isEditing = Boolean(editingSession);
-    const errors = validateForSubmit(isEditing);
-    setValidationErrors(errors);
-    if (errors.length > 0) {
-      setTimeout(() => {
-        validationRef.current?.scrollIntoView({
-          behavior: 'smooth',
-          block: 'center',
-        });
-      }, 60);
-      return;
-    }
-
+  const executeSubmitAndLock = async () => {
     const normalizedAbsentStaff: AbsentStaffEntry[] =
       batchType === 'morning'
         ? absentStaff
@@ -745,8 +843,8 @@ export const UserPortal: React.FC<UserPortalProps> = ({
         setSubmitBanner({
           type: res.synced ? 'success' : 'offline',
           text: res.synced
-            ? 'Report edited and Edit History updated in Management Tracker.'
-            : 'Edited report saved offline. Will auto-sync when online.',
+            ? 'Edited report saved to Google Drive and Edit History updated in Management Tracker.'
+            : 'Edited report saved offline. Will auto-sync to Google Drive when connected.',
         });
       } catch (err) {
         setSubmitBanner({
@@ -805,8 +903,8 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       setSubmitBanner({
         type: res.synced ? 'success' : 'offline',
         text: res.synced
-          ? 'Inspection submitted, locked, and synced to Management.'
-          : 'Saved offline in IndexedDB. Will auto-sync to Management when online.',
+          ? 'Inspection submitted, locked, and synced to Google Drive.'
+          : 'Saved offline in IndexedDB. Will auto-sync to Google Drive when connected.',
       });
     } catch (err) {
       setSubmitBanner({
@@ -816,6 +914,35 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmitAndLock = () => {
+    const isEditing = Boolean(editingSession);
+    const errors = validateForSubmit(isEditing);
+    setValidationErrors(errors);
+    if (errors.length > 0) {
+      setTimeout(() => {
+        validationRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'center',
+        });
+      }, 60);
+      return;
+    }
+
+    const batchLabel =
+      batchType === 'morning' ? 'Morning Opening' : 'Evening Closing';
+    setConfirmAction({
+      title: isEditing
+        ? 'Overwrite Submitted Report in Google Drive?'
+        : 'Submit & Lock Inspection to Google Drive?',
+      description: isEditing
+        ? `Save edited ${lockedOutlet.name} (${batchLabel} · ${inspectionDate}) report to Google Drive and record reason "${editReason.trim()}" in Edit History.`
+        : `Lock ${lockedOutlet.name} (${batchLabel} · ${inspectionDate}) and save the inspection report, photos, and live selfie to Google Drive.`,
+      confirmLabel: isEditing ? 'Update Report in Drive' : 'Lock & Save to Drive',
+      tone: 'primary',
+      run: executeSubmitAndLock,
+    });
   };
 
   const completedCount = checklistItems.filter((i) => i.status !== 'pending').length;
@@ -848,7 +975,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     (openIssues?.openContainers.length || 0);
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    await signOutGoogle();
     onSignedOut();
   };
 
@@ -1427,12 +1554,23 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                   Scoped strictly to your submissions for this outlet.
                 </p>
               </div>
-              <input
-                type="date"
-                value={reportDate}
-                onChange={(e) => setReportDate(e.target.value)}
-                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900 tabular-nums"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="date"
+                  value={reportDate}
+                  onChange={(e) => setReportDate(e.target.value)}
+                  className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900 tabular-nums"
+                />
+                <button
+                  type="button"
+                  disabled={loadingReports}
+                  onClick={() => void handleSyncReportDate()}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingReports ? 'animate-spin' : ''}`} />
+                  Sync Date
+                </button>
+              </div>
             </div>
 
             {mySessions.length > 0 && (
@@ -1456,6 +1594,16 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                       {dt}
                     </button>
                   ))}
+                {sessionsNextToken && (
+                  <button
+                    type="button"
+                    disabled={loadingMoreReports}
+                    onClick={() => void handleLoadMoreReports()}
+                    className="min-h-[36px] rounded-lg border border-sky-200 bg-sky-50 px-3 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+                  >
+                    {loadingMoreReports ? 'Loading…' : 'Load More (next 50)'}
+                  </button>
+                )}
               </div>
             )}
 
@@ -1535,7 +1683,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               </button>
             </div>
             <p className="text-sm text-slate-600">
-              This will permanently remove the submitted checklist report from your device and Management Tracker.
+              This will permanently remove the submitted checklist report from your device, Google Drive, and Management Tracker.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -1584,6 +1732,21 @@ export const UserPortal: React.FC<UserPortalProps> = ({
         onAddCustomContainer={handleAddCustomContainer}
         onRemoveContainer={handleRemoveContainer}
         onClose={() => setContModalOpen(false)}
+      />
+      <ConfirmActionModal
+        open={Boolean(confirmAction)}
+        title={confirmAction?.title || ''}
+        description={confirmAction?.description || ''}
+        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Drive'}
+        tone={confirmAction?.tone || 'primary'}
+        busy={submitting}
+        onConfirm={async () => {
+          if (!confirmAction) return;
+          const fn = confirmAction.run;
+          setConfirmAction(null);
+          await fn();
+        }}
+        onCancel={() => setConfirmAction(null)}
       />
     </div>
   );

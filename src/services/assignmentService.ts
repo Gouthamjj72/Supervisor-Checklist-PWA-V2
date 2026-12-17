@@ -1,53 +1,68 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  limit,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import { MANAGEMENT_PIN } from '../data/checklists';
-import {
   WorkAssignment,
   WorkAssignmentPortal,
   WorkAssignmentPriority,
   WorkAssignmentStatus,
 } from '../types/audit';
 import {
+  DEFAULT_DRIVE_PAGE_SIZE,
+  deleteDriveFileByName,
+  DriveFileMeta,
+  isDriveAuthError,
+  listDriveFilesPaginated,
+  MAX_DRIVE_PAGE_SIZE,
+  readDriveJsonFile,
+  upsertDriveJsonFile,
+} from './driveStorageService';
+import {
   auth,
-  db,
-  handleFirestoreError,
-  isQuotaExceededError,
+  hasDriveAccess,
   isTransientOfflineError,
-  OperationType,
-  reportQuotaExceeded,
 } from './firebase';
 import {
   deleteLocalWorkAssignment,
   getAllLocalWorkAssignments,
+  getAppState,
+  invalidateCachePrefix,
+  isCacheFresh,
+  markCacheFresh,
   saveLocalWorkAssignment,
+  setAppState,
 } from './offlineDb';
 
-function tsToIso(val: unknown, fallback: string): string {
-  if (val instanceof Timestamp) {
-    return val.toDate().toISOString();
-  }
-  if (typeof val === 'string') return val;
-  return fallback;
+const ASSIGNMENTS_TTL_MS = 3 * 60 * 1000;
+
+export function assignmentDriveFileName(
+  portal: WorkAssignmentPortal,
+  id: string
+): string {
+  return `assignment__${portal}__${id}.json`;
 }
 
-function mapDocToWorkAssignment(
-  id: string,
-  data: Record<string, unknown>
+async function shouldDownloadDriveFile(
+  file: DriveFileMeta,
+  hasLocalRecord: boolean,
+  forceRefresh = false
+): Promise<boolean> {
+  if (forceRefresh || !hasLocalRecord) return true;
+  if (!file.modifiedTime) return true;
+  const knownMod = await getAppState(`drive_mod_${file.id}`);
+  return knownMod !== file.modifiedTime;
+}
+
+async function rememberDriveFileModified(file: DriveFileMeta): Promise<void> {
+  if (file.modifiedTime) {
+    await setAppState(`drive_mod_${file.id}`, file.modifiedTime);
+  }
+}
+
+function normalizeWorkAssignment(
+  data: Partial<WorkAssignment>,
+  fallbackId = ''
 ): WorkAssignment {
   const assignedIso = String(data.assignedAtIso || new Date().toISOString());
   return {
-    id,
+    id: String(data.id || fallbackId),
     targetPortal:
       data.targetPortal === 'factory' || data.targetPortal === 'manager'
         ? data.targetPortal
@@ -74,103 +89,144 @@ function mapDocToWorkAssignment(
     completionNotes: data.completionNotes ? String(data.completionNotes) : undefined,
     completedByName: data.completedByName ? String(data.completedByName) : undefined,
     completedAtIso: data.completedAtIso ? String(data.completedAtIso) : undefined,
-    updatedAtIso: tsToIso(data.updatedAt, assignedIso),
+    updatedAtIso: String(data.updatedAtIso || assignedIso),
     syncStatus: 'synced',
   };
 }
 
-export async function loadAllWorkAssignments(): Promise<WorkAssignment[]> {
+export interface PaginatedAssignmentsResult {
+  items: WorkAssignment[];
+  nextPageToken: string | null;
+}
+
+export async function loadWorkAssignmentsPage(options?: {
+  portal?: 'all' | WorkAssignmentPortal;
+  scopeId?: string;
+  dateFilter?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedAssignmentsResult> {
+  const portal = options?.portal && options.portal !== 'all' ? options.portal : undefined;
+  const scopeId = options?.scopeId && options.scopeId !== 'all' ? options.scopeId : undefined;
+  const cleanDate = options?.dateFilter?.trim() || '';
+  const pageSize = Math.min(
+    MAX_DRIVE_PAGE_SIZE,
+    Math.max(1, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE)
+  );
+  const pageToken = options?.pageToken ?? null;
+  const forceRefresh = Boolean(options?.forceRefresh);
+
+  const matchesFilter = (a: WorkAssignment): boolean => {
+    if (portal && a.targetPortal !== portal) return false;
+    if (
+      scopeId &&
+      a.targetScopeId !== scopeId &&
+      a.targetScopeId !== 'all_outlets' &&
+      a.targetScopeId !== 'all_factory'
+    ) {
+      return false;
+    }
+    if (
+      cleanDate &&
+      a.dueDate !== cleanDate &&
+      a.assignedAtIso.slice(0, 10) !== cleanDate
+    ) {
+      return false;
+    }
+    return true;
+  };
+
   let localRows: WorkAssignment[] = [];
   try {
-    localRows = await getAllLocalWorkAssignments();
+    localRows = (await getAllLocalWorkAssignments()).filter(matchesFilter);
   } catch {
     localRows = [];
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = `wa_${portal || 'all'}_${scopeId || 'all'}_${cleanDate || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  const skipCloud =
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, ASSIGNMENTS_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const q = query(
-        collection(db, 'work_assignments'),
-        where('targetPortal', 'in', ['outlet', 'factory', 'manager']),
-        limit(60)
-      );
-      const snap = await getDocs(q);
-      const remote = snap.docs.map((d) => mapDocToWorkAssignment(d.id, d.data()));
-      for (const row of remote) {
-        await saveLocalWorkAssignment(row);
-      }
+      const { files, nextPageToken } = await listDriveFilesPaginated({
+        namePrefix: portal ? `assignment__${portal}__` : 'assignment__',
+        pageSize,
+        pageToken,
+      });
+
       const map = new Map<string, WorkAssignment>();
       localRows.forEach((r) => map.set(r.id, r));
-      remote.forEach((r) => map.set(r.id, r));
-      return Array.from(map.values()).sort((a, b) =>
-        b.assignedAtIso.localeCompare(a.assignedAtIso)
-      );
+
+      for (const file of files) {
+        const parts = file.name.replace(/\.json$/, '').split('__');
+        const expectedId = parts.slice(2).join('__');
+        const existing = map.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readDriveJsonFile<Partial<WorkAssignment>>(file.id);
+          const norm = normalizeWorkAssignment(remote, expectedId);
+          await saveLocalWorkAssignment(norm);
+          await rememberDriveFileModified(file);
+          if (matchesFilter(norm)) {
+            map.set(norm.id, norm);
+          }
+        }
+      }
+
+      if (!pageToken) {
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+      }
+      const items = Array.from(map.values())
+        .filter(matchesFilter)
+        .sort((a, b) => b.assignedAtIso.localeCompare(a.assignedAtIso));
+      return { items, nextPageToken };
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not load work assignments:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load work assignments from Google Drive:', error);
       }
     }
   }
 
-  return localRows;
+  return { items: localRows, nextPageToken: null };
+}
+
+export async function loadAllWorkAssignments(options?: {
+  forceRefresh?: boolean;
+  portal?: 'all' | WorkAssignmentPortal;
+  scopeId?: string;
+  dateFilter?: string;
+}): Promise<WorkAssignment[]> {
+  const { items } = await loadWorkAssignmentsPage({
+    portal: options?.portal,
+    scopeId: options?.scopeId,
+    dateFilter: options?.dateFilter,
+    forceRefresh: options?.forceRefresh,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+  });
+  return items;
 }
 
 export async function loadPortalWorkAssignments(
   portal: WorkAssignmentPortal,
-  scopeId?: string
+  scopeId?: string,
+  options?: { forceRefresh?: boolean; dateFilter?: string }
 ): Promise<WorkAssignment[]> {
-  let localRows: WorkAssignment[] = [];
-  try {
-    const allLocal = await getAllLocalWorkAssignments();
-    localRows = allLocal.filter(
-      (a) =>
-        a.targetPortal === portal &&
-        (!scopeId ||
-          a.targetScopeId === scopeId ||
-          a.targetScopeId === 'all_outlets' ||
-          a.targetScopeId === 'all_factory')
-    );
-  } catch {
-    localRows = [];
-  }
-
-  if (navigator.onLine && auth.currentUser) {
-    try {
-      const q = query(
-        collection(db, 'work_assignments'),
-        where('targetPortal', '==', portal),
-        limit(50)
-      );
-      const snap = await getDocs(q);
-      const remoteAll = snap.docs.map((d) => mapDocToWorkAssignment(d.id, d.data()));
-      for (const row of remoteAll) {
-        await saveLocalWorkAssignment(row);
-      }
-      const remoteFiltered = remoteAll.filter(
-        (a) =>
-          !scopeId ||
-          a.targetScopeId === scopeId ||
-          a.targetScopeId === 'all_outlets' ||
-          a.targetScopeId === 'all_factory'
-      );
-      const map = new Map<string, WorkAssignment>();
-      localRows.forEach((r) => map.set(r.id, r));
-      remoteFiltered.forEach((r) => map.set(r.id, r));
-      return Array.from(map.values()).sort((a, b) =>
-        b.assignedAtIso.localeCompare(a.assignedAtIso)
-      );
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not fetch portal work assignments:', error);
-      }
-    }
-  }
-
-  return localRows;
+  const { items } = await loadWorkAssignmentsPage({
+    portal,
+    scopeId,
+    dateFilter: options?.dateFilter,
+    forceRefresh: options?.forceRefresh,
+    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+  });
+  return items;
 }
 
 export async function createWorkAssignment(params: {
@@ -210,6 +266,7 @@ export async function createWorkAssignment(params: {
 
   const nowIso = new Date().toISOString();
   const id = `wa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const canSyncCloud = navigator.onLine && hasDriveAccess();
 
   const record: WorkAssignment = {
     id,
@@ -230,42 +287,27 @@ export async function createWorkAssignment(params: {
     assignedByName: params.assignedByName.trim().slice(0, 100) || 'Management',
     assignedAtIso: nowIso,
     updatedAtIso: nowIso,
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalWorkAssignment(record);
+  await invalidateCachePrefix('wa_');
 
-  if (navigator.onLine) {
-    const path = `work_assignments/${id}`;
+  if (canSyncCloud) {
     try {
-      await setDoc(doc(db, 'work_assignments', id), {
-        id: record.id,
-        targetPortal: record.targetPortal,
-        targetScopeId: record.targetScopeId,
-        targetScopeName: record.targetScopeName,
-        assignedToName: record.assignedToName,
-        assignedToDepartment: record.assignedToDepartment,
-        title: record.title,
-        instructions: record.instructions,
-        ...(record.sourceContext ? { sourceContext: record.sourceContext } : {}),
-        priority: record.priority,
-        status: record.status,
-        dueDate: record.dueDate,
-        assignedByUid: record.assignedByUid,
-        assignedByName: record.assignedByName,
-        assignedAtIso: record.assignedAtIso,
-        updatedAt: serverTimestamp(),
-        authPin: MANAGEMENT_PIN,
-      });
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return { ...record, syncStatus: 'pending_sync' };
-      }
-      if (isTransientOfflineError(error)) {
-        return { ...record, syncStatus: 'pending_sync' };
-      }
-      handleFirestoreError(error, OperationType.CREATE, path);
+      const file = await upsertDriveJsonFile(
+        assignmentDriveFileName(record.targetPortal, record.id),
+        { ...record, syncStatus: 'synced' },
+        {
+          kind: 'work_assignment',
+          targetPortal: record.targetPortal,
+        }
+      );
+      await rememberDriveFileModified(file);
+    } catch {
+      const pending = { ...record, syncStatus: 'pending_sync' as const };
+      await saveLocalWorkAssignment(pending);
+      return pending;
     }
   }
 
@@ -284,6 +326,7 @@ export async function updateWorkAssignmentStatus(params: {
 
   const nowIso = new Date().toISOString();
   const cleanNotes = params.completionNotes?.trim().slice(0, 600) || '';
+  const canSyncCloud = navigator.onLine && hasDriveAccess();
 
   const updated: WorkAssignment = {
     ...params.assignment,
@@ -296,37 +339,27 @@ export async function updateWorkAssignmentStatus(params: {
         }
       : {}),
     updatedAtIso: nowIso,
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalWorkAssignment(updated);
+  await invalidateCachePrefix('wa_');
 
-  if (navigator.onLine) {
-    const path = `work_assignments/${updated.id}`;
-    const patch: Record<string, unknown> = {
-      status: updated.status,
-      updatedAt: serverTimestamp(),
-    };
-    if (updated.completionNotes !== undefined) {
-      patch.completionNotes = updated.completionNotes;
-    }
-    if (updated.completedByName !== undefined) {
-      patch.completedByName = updated.completedByName;
-    }
-    if (updated.completedAtIso !== undefined) {
-      patch.completedAtIso = updated.completedAtIso;
-    }
+  if (canSyncCloud) {
     try {
-      await updateDoc(doc(db, 'work_assignments', updated.id), patch);
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return { ...updated, syncStatus: 'pending_sync' };
-      }
-      if (isTransientOfflineError(error)) {
-        return { ...updated, syncStatus: 'pending_sync' };
-      }
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      const file = await upsertDriveJsonFile(
+        assignmentDriveFileName(updated.targetPortal, updated.id),
+        { ...updated, syncStatus: 'synced' },
+        {
+          kind: 'work_assignment',
+          targetPortal: updated.targetPortal,
+        }
+      );
+      await rememberDriveFileModified(file);
+    } catch {
+      const pending = { ...updated, syncStatus: 'pending_sync' as const };
+      await saveLocalWorkAssignment(pending);
+      return pending;
     }
   }
 
@@ -334,18 +367,18 @@ export async function updateWorkAssignmentStatus(params: {
 }
 
 export async function deleteWorkAssignment(assignmentId: string): Promise<void> {
+  const allLocal = await getAllLocalWorkAssignments();
+  const target = allLocal.find((a) => a.id === assignmentId);
+
   await deleteLocalWorkAssignment(assignmentId);
-  if (navigator.onLine && auth.currentUser) {
-    const path = `work_assignments/${assignmentId}`;
-    try {
-      await deleteDoc(doc(db, 'work_assignments', assignmentId));
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return;
-      }
-      if (!isTransientOfflineError(error)) {
-        handleFirestoreError(error, OperationType.DELETE, path);
+  await invalidateCachePrefix('wa_');
+
+  if (navigator.onLine && hasDriveAccess()) {
+    if (target) {
+      await deleteDriveFileByName(assignmentDriveFileName(target.targetPortal, assignmentId));
+    } else {
+      for (const portal of ['outlet', 'factory', 'manager'] as const) {
+        await deleteDriveFileByName(assignmentDriveFileName(portal, assignmentId));
       }
     }
   }

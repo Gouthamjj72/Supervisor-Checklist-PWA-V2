@@ -1,16 +1,3 @@
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
 import { FACTORY_DEPARTMENTS } from '../data/factoryChecklists';
 import {
   FactoryAuditTrailEntry,
@@ -23,29 +10,62 @@ import {
   PhotoEvidence,
 } from '../types/audit';
 import {
+  DEFAULT_DRIVE_PAGE_SIZE,
+  DriveFileMeta,
+  isDriveAuthError,
+  listDriveFiles,
+  listDriveFilesPaginated,
+  MAX_DRIVE_PAGE_SIZE,
+  readDriveJsonByName,
+  readDriveJsonFile,
+  upsertDriveJsonFile,
+} from './driveStorageService';
+import {
   auth,
-  db,
-  handleFirestoreError,
-  isQuotaExceededError,
+  hasDriveAccess,
   isTransientOfflineError,
-  OperationType,
-  reportQuotaExceeded,
 } from './firebase';
 import {
   deleteFactoryDraft,
   getAllLocalFactoryAudits,
+  getAppState,
   getLocalFactoryAudit,
   getLocalFactorySubmissionsByDate,
+  invalidateCacheKey,
+  invalidateCachePrefix,
+  isCacheFresh,
+  markCacheFresh,
   saveLocalFactoryAudit,
   saveLocalFactorySubmission,
+  setAppState,
 } from './offlineDb';
 
-function tsToIso(val: unknown, fallback: string): string {
-  if (val instanceof Timestamp) {
-    return val.toDate().toISOString();
+const FACTORY_DAY_TTL_MS = 3 * 60 * 1000;
+const FACTORY_HISTORY_TTL_MS = 5 * 60 * 1000;
+
+export function factorySubDriveFileName(id: string): string {
+  return `factory_sub__${id}.json`;
+}
+
+export function factoryAuditDriveFileName(auditDate: string): string {
+  return `factory_audit__${auditDate}.json`;
+}
+
+async function shouldDownloadDriveFile(
+  file: DriveFileMeta,
+  hasLocalRecord: boolean,
+  forceRefresh = false
+): Promise<boolean> {
+  if (forceRefresh || !hasLocalRecord) return true;
+  if (!file.modifiedTime) return true;
+  const knownMod = await getAppState(`drive_mod_${file.id}`);
+  return knownMod !== file.modifiedTime;
+}
+
+async function rememberDriveFileModified(file: DriveFileMeta): Promise<void> {
+  if (file.modifiedTime) {
+    await setAppState(`drive_mod_${file.id}`, file.modifiedTime);
   }
-  if (typeof val === 'string') return val;
-  return fallback;
 }
 
 function cleanPhotoEvidences(list?: PhotoEvidence[]): PhotoEvidence[] {
@@ -116,13 +136,13 @@ function cleanDepartmentItems(
   }));
 }
 
-function mapDocToDeptSubmission(
-  id: string,
-  data: Record<string, unknown>
+function normalizeDeptSubmission(
+  data: Partial<FactoryDepartmentSubmission>,
+  fallbackId = ''
 ): FactoryDepartmentSubmission {
   const submittedIso = String(data.submittedAtIso || new Date().toISOString());
   return {
-    id,
+    id: String(data.id || fallbackId),
     auditDate: String(data.auditDate || ''),
     departmentId: (data.departmentId as FactoryDepartmentId) || 'lassi',
     departmentName: String(data.departmentName || ''),
@@ -132,7 +152,7 @@ function mapDocToDeptSubmission(
     employeeEmail: String(data.employeeEmail || ''),
     employeeRole: (data.employeeRole as FactoryUserRole) || 'department_staff',
     submittedAtIso: submittedIso,
-    updatedAtIso: tsToIso(data.updatedAt, submittedIso),
+    updatedAtIso: String(data.updatedAtIso || submittedIso),
     items: Array.isArray(data.items)
       ? (data.items as FactoryChecklistItemEntry[])
       : [],
@@ -143,14 +163,14 @@ function mapDocToDeptSubmission(
   };
 }
 
-function mapDocToFinalAudit(
-  id: string,
-  data: Record<string, unknown>
+function normalizeFinalAudit(
+  data: Partial<FactoryFinalAuditRecord>,
+  fallbackDate = ''
 ): FactoryFinalAuditRecord {
   const verifiedIso = String(data.finalVerifiedAtIso || new Date().toISOString());
   return {
-    id,
-    auditDate: String(data.auditDate || id),
+    id: String(data.id || data.auditDate || fallbackDate),
+    auditDate: String(data.auditDate || data.id || fallbackDate),
     finalSubmitted: Boolean(data.finalSubmitted),
     auditResult: (data.auditResult as FactoryFinalAuditResult) || 'PENDING',
     finalAuditRemarks: String(data.finalAuditRemarks || ''),
@@ -190,7 +210,6 @@ export function validateDepartmentChecklist(
       }
       continue;
     }
-    // Pass: photo evidence is optional; Fail: photo evidence + remarks + corrective action are mandatory
     if (item.status === 'fail') {
       if (!item.photoEvidences || item.photoEvidences.length === 0) {
         errors.push(`#${item.order} (FAIL) requires at least 1 photographic evidence attachment.`);
@@ -206,7 +225,10 @@ export function validateDepartmentChecklist(
   return errors;
 }
 
-export async function loadFactoryDayData(auditDate: string): Promise<{
+export async function loadFactoryDayData(
+  auditDate: string,
+  options?: { forceRefresh?: boolean }
+): Promise<{
   submissions: Record<FactoryDepartmentId, FactoryDepartmentSubmission | undefined>;
   finalAudit: FactoryFinalAuditRecord | null;
 }> {
@@ -226,35 +248,48 @@ export async function loadFactoryDayData(auditDate: string): Promise<{
     // Ignore local read failure
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = `factory_day_${auditDate}_at`;
+  const hasCached = Object.keys(map).length > 0 || Boolean(finalAudit);
+  const skipCloud =
+    !options?.forceRefresh && hasCached && (await isCacheFresh(cacheKey, FACTORY_DAY_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const q = query(
-        collection(db, 'factory_department_submissions'),
-        where('auditDate', '==', auditDate),
-        limit(10)
-      );
-      const snap = await getDocs(q);
-      for (const d of snap.docs) {
-        const parsed = mapDocToDeptSubmission(d.id, d.data());
-        if (map[parsed.departmentId]?.syncStatus === 'pending_sync') {
-          continue;
+      const files = await listDriveFiles({
+        namePrefix: `factory_sub__${auditDate}__`,
+        pageSize: 12,
+      });
+
+      for (const file of files) {
+        const expectedId = file.name.replace(/^factory_sub__/, '').replace(/\.json$/, '');
+        const deptId = expectedId.split('__')[1] as FactoryDepartmentId | undefined;
+        const existing = deptId ? map[deptId] : undefined;
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadDriveFile(file, Boolean(existing), Boolean(options?.forceRefresh))) {
+          const remote = await readDriveJsonFile<Partial<FactoryDepartmentSubmission>>(file.id);
+          const parsed = normalizeDeptSubmission(remote, expectedId);
+          map[parsed.departmentId] = parsed;
+          await saveLocalFactorySubmission(parsed);
+          await rememberDriveFileModified(file);
         }
-        map[parsed.departmentId] = parsed;
-        await saveLocalFactorySubmission(parsed);
       }
 
       if (finalAudit?.syncStatus !== 'pending_sync') {
-        const finalSnap = await getDoc(doc(db, 'factory_audits', auditDate));
-        if (finalSnap.exists()) {
-          finalAudit = mapDocToFinalAudit(finalSnap.id, finalSnap.data());
+        const finalRemote = await readDriveJsonByName<Partial<FactoryFinalAuditRecord>>(
+          factoryAuditDriveFileName(auditDate)
+        );
+        if (finalRemote) {
+          finalAudit = normalizeFinalAudit(finalRemote.data, auditDate);
           await saveLocalFactoryAudit(finalAudit);
+          await rememberDriveFileModified(finalRemote.file);
         }
       }
+
+      await markCacheFresh(cacheKey);
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not refresh factory day data from cloud:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not refresh factory day data from Google Drive:', error);
       }
     }
   }
@@ -265,44 +300,98 @@ export async function loadFactoryDayData(auditDate: string): Promise<{
   };
 }
 
-export async function listFactoryAuditHistory(
-  maxDays = 20
-): Promise<FactoryFinalAuditRecord[]> {
+export interface PaginatedFactoryHistoryResult {
+  items: FactoryFinalAuditRecord[];
+  nextPageToken: string | null;
+}
+
+export async function listFactoryAuditHistoryPage(options?: {
+  dateFilter?: string;
+  pageSize?: number;
+  pageToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<PaginatedFactoryHistoryResult> {
+  const cleanDate = options?.dateFilter?.trim() || '';
+  const pageSize = Math.min(
+    MAX_DRIVE_PAGE_SIZE,
+    Math.max(1, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE)
+  );
+  const pageToken = options?.pageToken ?? null;
+  const forceRefresh = Boolean(options?.forceRefresh);
+
   let localRows: FactoryFinalAuditRecord[] = [];
   try {
     localRows = await getAllLocalFactoryAudits();
+    if (cleanDate) {
+      localRows = localRows.filter((r) => r.auditDate === cleanDate);
+    }
   } catch {
     localRows = [];
   }
 
-  if (navigator.onLine && auth.currentUser) {
+  const cacheKey = `factory_history_${cleanDate || 'all'}_at`;
+  const hasSyncedBefore = (await getAppState(`${cacheKey}_synced`)) === '1';
+  const skipCloud =
+    !forceRefresh &&
+    !pageToken &&
+    (localRows.length > 0 || hasSyncedBefore) &&
+    (await isCacheFresh(cacheKey, FACTORY_HISTORY_TTL_MS));
+
+  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
     try {
-      const q = query(
-        collection(db, 'factory_audits'),
-        where('auditDate', '>=', '2024-01-01'),
-        limit(Math.min(30, maxDays))
-      );
-      const snap = await getDocs(q);
-      const remote = snap.docs.map((d) => mapDocToFinalAudit(d.id, d.data()));
-      for (const rec of remote) {
-        await saveLocalFactoryAudit(rec);
-      }
+      const { files, nextPageToken } = await listDriveFilesPaginated({
+        namePrefix: cleanDate ? `factory_audit__${cleanDate}` : 'factory_audit__',
+        pageSize,
+        pageToken,
+      });
       const mergedMap = new Map<string, FactoryFinalAuditRecord>();
       localRows.forEach((r) => mergedMap.set(r.auditDate, r));
-      remote.forEach((r) => mergedMap.set(r.auditDate, r));
-      return Array.from(mergedMap.values()).sort((a, b) =>
-        b.auditDate.localeCompare(a.auditDate)
-      );
+
+      for (const file of files) {
+        const datePart = file.name.replace(/^factory_audit__/, '').replace(/\.json$/, '');
+        const existing = mergedMap.get(datePart);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readDriveJsonFile<Partial<FactoryFinalAuditRecord>>(file.id);
+          const norm = normalizeFinalAudit(remote, datePart);
+          await saveLocalFactoryAudit(norm);
+          await rememberDriveFileModified(file);
+          mergedMap.set(norm.auditDate, norm);
+        }
+      }
+
+      if (!pageToken) {
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+      }
+      const items = Array.from(mergedMap.values())
+        .filter((r) => !cleanDate || r.auditDate === cleanDate)
+        .sort((a, b) => b.auditDate.localeCompare(a.auditDate));
+      return { items, nextPageToken };
     } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-      } else if (!isTransientOfflineError(error)) {
-        console.warn('Could not list factory audit history:', error);
+      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not list factory audit history from Google Drive:', error);
       }
     }
   }
 
-  return localRows.sort((a, b) => b.auditDate.localeCompare(a.auditDate));
+  return {
+    items: localRows.sort((a, b) => b.auditDate.localeCompare(a.auditDate)),
+    nextPageToken: null,
+  };
+}
+
+export async function listFactoryAuditHistory(
+  maxDays = DEFAULT_DRIVE_PAGE_SIZE,
+  options?: { forceRefresh?: boolean; dateFilter?: string }
+): Promise<FactoryFinalAuditRecord[]> {
+  const { items } = await listFactoryAuditHistoryPage({
+    dateFilter: options?.dateFilter,
+    pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, maxDays),
+    forceRefresh: options?.forceRefresh,
+  });
+  return items;
 }
 
 export async function submitFactoryDepartment(params: {
@@ -355,6 +444,7 @@ export async function submitFactoryDepartment(params: {
     } Fail, ${cleanItems.filter((i) => i.status === 'na').length} N/A`,
   };
 
+  const canSyncCloud = navigator.onLine && hasDriveAccess();
   const nextSubmission: FactoryDepartmentSubmission = {
     id: docId,
     auditDate,
@@ -369,50 +459,30 @@ export async function submitFactoryDepartment(params: {
     updatedAtIso: nowIso,
     items: cleanItems,
     auditTrail: [...(existingSubmission?.auditTrail || []), trailEntry].slice(-60),
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalFactorySubmission(nextSubmission);
   await deleteFactoryDraft(docId);
+  await invalidateCacheKey(`factory_day_${auditDate}_at`);
 
-  if (navigator.onLine) {
-    const path = `factory_department_submissions/${docId}`;
-    const docRef = doc(db, 'factory_department_submissions', docId);
+  if (canSyncCloud) {
     try {
-      const existingSnap = await getDoc(docRef);
-      if (existingSnap.exists()) {
-        await updateDoc(docRef, {
-          items: nextSubmission.items,
-          auditTrail: nextSubmission.auditTrail,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await setDoc(docRef, {
-          id: nextSubmission.id,
-          auditDate: nextSubmission.auditDate,
-          departmentId: nextSubmission.departmentId,
-          departmentName: nextSubmission.departmentName,
-          status: 'submitted',
-          employeeUid: nextSubmission.employeeUid,
-          employeeName: nextSubmission.employeeName,
-          employeeEmail: nextSubmission.employeeEmail,
-          employeeRole: nextSubmission.employeeRole,
-          submittedAtIso: nextSubmission.submittedAtIso,
-          updatedAt: serverTimestamp(),
-          items: nextSubmission.items,
-          auditTrail: nextSubmission.auditTrail,
-        });
-      }
+      const file = await upsertDriveJsonFile(
+        factorySubDriveFileName(docId),
+        { ...nextSubmission, syncStatus: 'synced' },
+        {
+          kind: 'factory_department_submission',
+          auditDate,
+          departmentId,
+        }
+      );
+      await rememberDriveFileModified(file);
       await saveLocalFactorySubmission({ ...nextSubmission, syncStatus: 'synced' });
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return { ...nextSubmission, syncStatus: 'pending_sync' };
-      }
-      if (isTransientOfflineError(error)) {
-        return { ...nextSubmission, syncStatus: 'pending_sync' };
-      }
-      handleFirestoreError(error, OperationType.WRITE, path);
+    } catch {
+      const pending = { ...nextSubmission, syncStatus: 'pending_sync' as const };
+      await saveLocalFactorySubmission(pending);
+      return pending;
     }
   }
 
@@ -461,33 +531,34 @@ export async function verifyDepartmentCorrectiveAction(params: {
       : itemId,
   };
 
+  const canSyncCloud = navigator.onLine && hasDriveAccess();
   const updated: FactoryDepartmentSubmission = {
     ...submission,
     items: cleanDepartmentItems(nextItems),
     updatedAtIso: nowIso,
     auditTrail: [...(submission.auditTrail || []), trailEntry].slice(-60),
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalFactorySubmission(updated);
+  await invalidateCacheKey(`factory_day_${submission.auditDate}_at`);
 
-  if (navigator.onLine) {
-    const path = `factory_department_submissions/${submission.id}`;
+  if (canSyncCloud) {
     try {
-      await updateDoc(doc(db, 'factory_department_submissions', submission.id), {
-        items: updated.items,
-        auditTrail: updated.auditTrail,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return { ...updated, syncStatus: 'pending_sync' };
-      }
-      if (isTransientOfflineError(error)) {
-        return { ...updated, syncStatus: 'pending_sync' };
-      }
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      const file = await upsertDriveJsonFile(
+        factorySubDriveFileName(submission.id),
+        { ...updated, syncStatus: 'synced' },
+        {
+          kind: 'factory_department_submission',
+          auditDate: updated.auditDate,
+          departmentId: updated.departmentId,
+        }
+      );
+      await rememberDriveFileModified(file);
+    } catch {
+      const pending = { ...updated, syncStatus: 'pending_sync' as const };
+      await saveLocalFactorySubmission(pending);
+      return pending;
     }
   }
 
@@ -619,6 +690,7 @@ export async function submitFactoryFinalAudit(params: {
     details: finalAuditRemarks.trim().slice(0, 200),
   };
 
+  const canSyncCloud = navigator.onLine && hasDriveAccess();
   const record: FactoryFinalAuditRecord = {
     id: auditDate,
     auditDate,
@@ -635,55 +707,29 @@ export async function submitFactoryFinalAudit(params: {
     selfieCapturedAtIso: existingFinalAudit?.selfieCapturedAtIso || selfieCapturedAtIso || nowIso,
     finalVerifiedAtIso: nowIso,
     auditTrail: [...(existingFinalAudit?.auditTrail || []), trailEntry].slice(-40),
-    syncStatus: navigator.onLine ? 'synced' : 'pending_sync',
+    syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
 
   await saveLocalFactoryAudit(record);
+  await invalidateCacheKey(`factory_day_${auditDate}_at`);
+  await invalidateCachePrefix('factory_history_');
 
-  if (navigator.onLine) {
-    const path = `factory_audits/${auditDate}`;
-    const docRef = doc(db, 'factory_audits', auditDate);
+  if (canSyncCloud) {
     try {
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        await updateDoc(docRef, {
-          auditResult: record.auditResult,
-          finalAuditRemarks: record.finalAuditRemarks,
-          correctiveActionsVerified: record.correctiveActionsVerified,
-          criticalSafetyEscalated: record.criticalSafetyEscalated,
-          auditTrail: record.auditTrail,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await setDoc(docRef, {
-          id: record.id,
-          auditDate: record.auditDate,
-          finalSubmitted: true,
-          auditResult: record.auditResult,
-          finalAuditRemarks: record.finalAuditRemarks,
-          physicalVerificationConfirmed: true,
-          correctiveActionsVerified: record.correctiveActionsVerified,
-          criticalSafetyEscalated: record.criticalSafetyEscalated,
-          auditManagerUid: record.auditManagerUid,
-          auditManagerName: record.auditManagerName,
-          auditManagerEmail: record.auditManagerEmail,
-          selfiePhoto: record.selfiePhoto,
-          selfieCapturedAtIso: record.selfieCapturedAtIso,
-          finalVerifiedAtIso: record.finalVerifiedAtIso,
-          auditTrail: record.auditTrail,
-          updatedAt: serverTimestamp(),
-        });
-      }
+      const file = await upsertDriveJsonFile(
+        factoryAuditDriveFileName(auditDate),
+        { ...record, syncStatus: 'synced' },
+        {
+          kind: 'factory_final_audit',
+          auditDate,
+        }
+      );
+      await rememberDriveFileModified(file);
       await saveLocalFactoryAudit({ ...record, syncStatus: 'synced' });
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        reportQuotaExceeded(true);
-        return { ...record, syncStatus: 'pending_sync' };
-      }
-      if (isTransientOfflineError(error)) {
-        return { ...record, syncStatus: 'pending_sync' };
-      }
-      handleFirestoreError(error, OperationType.WRITE, path);
+    } catch {
+      const pending = { ...record, syncStatus: 'pending_sync' as const };
+      await saveLocalFactoryAudit(pending);
+      return pending;
     }
   }
 
