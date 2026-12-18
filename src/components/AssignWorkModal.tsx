@@ -340,9 +340,9 @@ export const AssignWorkModal: React.FC<AssignWorkModalProps> = ({
       </form>
       <ConfirmActionModal
         open={confirmSaveOpen}
-        title="Save Work Assignment to Google Drive?"
-        description={`Assign "${title.trim()}" to ${assignedToName.trim()} (${assignedToDepartment.trim()}) for ${resolveScopeName()} (Due ${dueDate}). This creates a work assignment file in Google Drive.`}
-        confirmLabel="Assign & Save to Drive"
+        title="Save Work Assignment to Cloud Storage?"
+        description={`Assign "${title.trim()}" to ${assignedToName.trim()} (${assignedToDepartment.trim()}) for ${resolveScopeName()} (Due ${dueDate}). This creates a work assignment file in Google Cloud Storage.`}
+        confirmLabel="Assign & Save to Cloud"
         tone="danger"
         busy={saving}
         onConfirm={executeCreateAssignment}

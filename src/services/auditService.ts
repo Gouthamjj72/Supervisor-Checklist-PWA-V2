@@ -20,20 +20,20 @@ import {
   computeSessionSummary,
 } from '../utils/sessionDiff';
 import {
-  DEFAULT_DRIVE_PAGE_SIZE,
-  deleteDriveFileByName,
-  DriveFileMeta,
-  isDriveAuthError,
-  listDriveFiles,
-  listDriveFilesPaginated,
-  MAX_DRIVE_PAGE_SIZE,
-  readDriveJsonByName,
-  readDriveJsonFile,
-  upsertDriveJsonFile,
-} from './driveStorageService';
+  CloudFileMeta,
+  DEFAULT_CLOUD_PAGE_SIZE,
+  deleteCloudFileByName,
+  GCS_ROOT_PREFIX,
+  isCloudStorageAuthError,
+  listCloudObjectsPaginated,
+  MAX_CLOUD_PAGE_SIZE,
+  readCloudJsonByName,
+  readCloudJsonFile,
+  upsertCloudJsonFile,
+} from './cloudStorageService';
 import {
   auth,
-  hasDriveAccess,
+  hasCloudStorageAccess,
   isTransientOfflineError,
 } from './firebase';
 import {
@@ -65,11 +65,11 @@ const CONFIG_CACHE_TTL_MS = 60 * 60 * 1000;
 const OPERATIONAL_CACHE_TTL_MS = 3 * 60 * 1000;
 const ADMIN_PAST_DATE_TTL_MS = 10 * 60 * 1000;
 
-export function sessionDriveFileName(sessionId: string): string {
+export function sessionCloudFileName(sessionId: string): string {
   return `session__${sessionId}.json`;
 }
 
-export function openIssuesDriveFileName(outletId: string): string {
+export function openIssuesCloudFileName(outletId: string): string {
   return `open_issues__${outletId}.json`;
 }
 
@@ -79,20 +79,20 @@ function getCutoffDateString(daysAgo: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-async function shouldDownloadDriveFile(
-  file: DriveFileMeta,
+async function shouldDownloadCloudFile(
+  file: CloudFileMeta,
   hasLocalRecord: boolean,
   forceRefresh = false
 ): Promise<boolean> {
   if (forceRefresh || !hasLocalRecord) return true;
   if (!file.modifiedTime) return true;
-  const knownMod = await getAppState(`drive_mod_${file.id}`);
+  const knownMod = await getAppState(`gcs_mod_${file.name}`);
   return knownMod !== file.modifiedTime;
 }
 
-async function rememberDriveFileModified(file: DriveFileMeta): Promise<void> {
+async function rememberCloudFileModified(file: CloudFileMeta): Promise<void> {
   if (file.modifiedTime) {
-    await setAppState(`drive_mod_${file.id}`, file.modifiedTime);
+    await setAppState(`gcs_mod_${file.name}`, file.modifiedTime);
   }
 }
 
@@ -168,7 +168,7 @@ export function subscribeOutlets(onUpdate: (outlets: Outlet[]) => void): () => v
     if (!active) return;
     onUpdate(mergeOutlets(cached));
 
-    if (!navigator.onLine || !hasDriveAccess()) return;
+    if (!navigator.onLine || !hasCloudStorageAccess()) return;
     if (
       cached.length > 0 &&
       (await isCacheFresh('outlets_fetched_at', CONFIG_CACHE_TTL_MS))
@@ -177,15 +177,15 @@ export function subscribeOutlets(onUpdate: (outlets: Outlet[]) => void): () => v
     }
 
     try {
-      const remote = await readDriveJsonByName<{ outlets?: Outlet[] }>('outlets.json');
+      const remote = await readCloudJsonByName<{ outlets?: Outlet[] }>('outlets.json');
       if (!active) return;
       const merged = mergeOutlets(remote?.data?.outlets || []);
       await saveCachedOutlets(merged);
       await markCacheFresh('outlets_fetched_at');
       onUpdate(merged);
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not refresh outlets from Google Drive; using cached outlets:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not refresh outlets from Cloud Storage; using cached outlets:', error);
       }
     }
   });
@@ -224,8 +224,8 @@ export async function addCustomOutlet(
   await saveCachedOutlets(merged);
   await markCacheFresh('outlets_fetched_at');
 
-  if (navigator.onLine && hasDriveAccess()) {
-    await upsertDriveJsonFile('outlets.json', {
+  if (navigator.onLine && hasCloudStorageAccess()) {
+    await upsertCloudJsonFile('outlets.json', {
       updatedAtIso: new Date().toISOString(),
       outlets: merged,
     });
@@ -246,7 +246,7 @@ export function subscribeChecklistConfig(
     if (!active) return;
     onUpdate(cached && cached.length > 0 ? cached : defaults);
 
-    if (!navigator.onLine || !hasDriveAccess()) return;
+    if (!navigator.onLine || !hasCloudStorageAccess()) return;
     if (
       cached &&
       cached.length > 0 &&
@@ -256,7 +256,7 @@ export function subscribeChecklistConfig(
     }
 
     try {
-      const remote = await readDriveJsonByName<{ items?: ConfigListItem[] }>(
+      const remote = await readCloudJsonByName<{ items?: ConfigListItem[] }>(
         `config__${configId}.json`
       );
       if (!active) return;
@@ -268,8 +268,8 @@ export function subscribeChecklistConfig(
       }
       await markCacheFresh(`config_${configId}_at`);
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn(`Could not refresh ${configId} config from Google Drive:`, error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn(`Could not refresh ${configId} config from Cloud Storage:`, error);
       }
     }
   });
@@ -293,9 +293,9 @@ export async function saveChecklistConfig(
   await saveCachedConfig(configId, cleanItems);
   await markCacheFresh(`config_${configId}_at`);
 
-  if (!navigator.onLine || !hasDriveAccess()) return;
+  if (!navigator.onLine || !hasCloudStorageAccess()) return;
 
-  await upsertDriveJsonFile(`config__${configId}.json`, {
+  await upsertCloudJsonFile(`config__${configId}.json`, {
     id: configId,
     items: cleanItems,
     updatedBy: updatedBy || 'Supervisor',
@@ -313,15 +313,15 @@ export function subscribeOpenIssues(
     if (!active) return;
     if (cached) onUpdate(cached);
 
-    if (!navigator.onLine || !hasDriveAccess()) return;
+    if (!navigator.onLine || !hasCloudStorageAccess()) return;
     const cacheKey = `open_issues_${outletId}_at`;
     if (await isCacheFresh(cacheKey, OPERATIONAL_CACHE_TTL_MS)) {
       return;
     }
 
     try {
-      const remote = await readDriveJsonByName<OutletOpenIssues>(
-        openIssuesDriveFileName(outletId)
+      const remote = await readCloudJsonByName<OutletOpenIssues>(
+        openIssuesCloudFileName(outletId)
       );
       if (!active) return;
       await markCacheFresh(cacheKey);
@@ -346,8 +346,8 @@ export function subscribeOpenIssues(
       await saveCachedOpenIssues(parsed);
       onUpdate(parsed);
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not fetch outlet open issues from Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not fetch outlet open issues from Cloud Storage:', error);
       }
     }
   });
@@ -431,15 +431,15 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
   await markCacheFresh(`open_issues_${session.outletId}_at`);
   await invalidateCacheKey('admin_open_issues_at');
 
-  if (navigator.onLine && hasDriveAccess()) {
+  if (navigator.onLine && hasCloudStorageAccess()) {
     try {
-      await upsertDriveJsonFile(openIssuesDriveFileName(session.outletId), nextIssues, {
+      await upsertCloudJsonFile(openIssuesCloudFileName(session.outletId), nextIssues, {
         kind: 'open_issues',
         outletId: session.outletId,
       });
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not sync outlet open issues to Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not sync outlet open issues to Cloud Storage:', error);
       }
     }
   }
@@ -455,22 +455,21 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
     await getAllLocalSessionsByOutlet(outletId)
   ).filter((s) => s.inspectionDate >= recentCutoff);
 
-  if (navigator.onLine && hasDriveAccess()) {
+  if (navigator.onLine && hasCloudStorageAccess()) {
     try {
-      const files = await listDriveFiles({
-        namePrefix: 'session__',
-        nameContains: `__${outletId}__`,
+      const { files } = await listCloudObjectsPaginated({
+        folderPath: `${GCS_ROOT_PREFIX}/sessions_by_outlet/${outletId}`,
         pageSize: 16,
       });
       const localMap = new Map(outletSessions.map((s) => [s.id, s]));
       for (const file of files) {
         const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
         const hasLocal = localMap.has(expectedId);
-        if (await shouldDownloadDriveFile(file, hasLocal)) {
-          const remote = await readDriveJsonFile<Partial<InspectionSessionRecord>>(file.id);
+        if (await shouldDownloadCloudFile(file, hasLocal)) {
+          const remote = await readCloudJsonFile<Partial<InspectionSessionRecord>>(file.id);
           const norm = normalizeSessionRecord(remote, expectedId);
           await saveLocalSession(norm);
-          await rememberDriveFileModified(file);
+          await rememberCloudFileModified(file);
           localMap.set(norm.id, norm);
         }
       }
@@ -478,7 +477,7 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
         (s) => s.inspectionDate >= recentCutoff
       );
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
         console.warn('Could not refresh outlet sessions while recomputing issues:', error);
       }
     }
@@ -506,15 +505,15 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
   await markCacheFresh(`open_issues_${outletId}_at`);
   await invalidateCacheKey('admin_open_issues_at');
 
-  if (navigator.onLine && hasDriveAccess()) {
+  if (navigator.onLine && hasCloudStorageAccess()) {
     try {
-      await upsertDriveJsonFile(openIssuesDriveFileName(outletId), nextIssues, {
+      await upsertCloudJsonFile(openIssuesCloudFileName(outletId), nextIssues, {
         kind: 'open_issues',
         outletId,
       });
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not update recomputed open issues on Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not update recomputed open issues on Cloud Storage:', error);
       }
     }
   }
@@ -527,20 +526,20 @@ export async function checkExistingSessionStatus(
   if (local) {
     return local.status;
   }
-  if (!navigator.onLine || !hasDriveAccess()) return 'none';
+  if (!navigator.onLine || !hasCloudStorageAccess()) return 'none';
   const cacheKey = `session_check_${sessionId}_at`;
   if (await isCacheFresh(cacheKey, OPERATIONAL_CACHE_TTL_MS)) {
     return 'none';
   }
   try {
-    const remote = await readDriveJsonByName<Partial<InspectionSessionRecord>>(
-      sessionDriveFileName(sessionId)
+    const remote = await readCloudJsonByName<Partial<InspectionSessionRecord>>(
+      sessionCloudFileName(sessionId)
     );
     await markCacheFresh(cacheKey);
     if (!remote) return 'none';
     const session = normalizeSessionRecord(remote.data, sessionId);
     await saveLocalSession(session);
-    await rememberDriveFileModified(remote.file);
+    await rememberCloudFileModified(remote.file);
     return session.status;
   } catch {
     return 'none';
@@ -636,10 +635,10 @@ function cleanSessionPayload(session: InspectionSessionRecord): InspectionSessio
   };
 }
 
-async function writeSessionToDrive(session: InspectionSessionRecord): Promise<void> {
+async function writeSessionToCloud(session: InspectionSessionRecord): Promise<void> {
   const payload = cleanSessionPayload(session);
-  const file = await upsertDriveJsonFile(
-    sessionDriveFileName(session.id),
+  const file = await upsertCloudJsonFile(
+    sessionCloudFileName(session.id),
     payload,
     {
       kind: 'inspection_session',
@@ -648,7 +647,7 @@ async function writeSessionToDrive(session: InspectionSessionRecord): Promise<vo
       supervisorUid: payload.supervisorUid,
     }
   );
-  await rememberDriveFileModified(file);
+  await rememberCloudFileModified(file);
 }
 
 export async function submitInspectionSession(
@@ -658,7 +657,7 @@ export async function submitInspectionSession(
     throw new Error('Supervisor selfie image is mandatory before submitting the report.');
   }
 
-  const canSyncCloud = navigator.onLine && Boolean(auth.currentUser) && hasDriveAccess();
+  const canSyncCloud = navigator.onLine && hasCloudStorageAccess();
   const lockedRecord: InspectionSessionRecord = {
     ...session,
     status: 'locked',
@@ -675,17 +674,12 @@ export async function submitInspectionSession(
 
   if (canSyncCloud) {
     try {
-      await writeSessionToDrive(lockedRecord);
+      await writeSessionToCloud(lockedRecord);
       await syncOutletOpenIssues(lockedRecord);
       await saveLocalSession({ ...lockedRecord, syncStatus: 'synced' });
       await removeQueuedSyncItem(lockedRecord.id);
       return { synced: true };
-    } catch (err) {
-      if (isDriveAuthError(err) || isTransientOfflineError(err)) {
-        await queueSessionForSync({ ...lockedRecord, syncStatus: 'pending_sync' });
-        await saveLocalSession({ ...lockedRecord, syncStatus: 'pending_sync' });
-        return { synced: false };
-      }
+    } catch {
       await queueSessionForSync({ ...lockedRecord, syncStatus: 'pending_sync' });
       await saveLocalSession({ ...lockedRecord, syncStatus: 'pending_sync' });
       return { synced: false };
@@ -748,7 +742,7 @@ export async function editSubmittedSession(params: {
     changesSummary,
   };
 
-  const canSyncCloud = navigator.onLine && Boolean(auth.currentUser) && hasDriveAccess();
+  const canSyncCloud = navigator.onLine && hasCloudStorageAccess();
   const updatedSession: InspectionSessionRecord = {
     ...previousSession,
     status: 'locked',
@@ -777,7 +771,7 @@ export async function editSubmittedSession(params: {
 
   if (canSyncCloud) {
     try {
-      await writeSessionToDrive(updatedSession);
+      await writeSessionToCloud(updatedSession);
       await recomputeOutletOpenIssues(updatedSession.outletId);
       await saveLocalSession({ ...updatedSession, syncStatus: 'synced' });
       await removeQueuedSyncItem(updatedSession.id);
@@ -807,29 +801,29 @@ export async function deleteSubmittedSession(
   await invalidateCachePrefix(`sup_sessions_${session.supervisorUid}_${session.outletId}_`);
   await invalidateCacheKey(`session_check_${session.id}_at`);
 
-  if (navigator.onLine && hasDriveAccess()) {
-    await deleteDriveFileByName(sessionDriveFileName(session.id));
+  if (navigator.onLine && hasCloudStorageAccess()) {
+    await deleteCloudFileByName(sessionCloudFileName(session.id));
     await recomputeOutletOpenIssues(session.outletId);
   }
 }
 
 export async function drainPendingSyncQueue(): Promise<number> {
-  if (!navigator.onLine || !auth.currentUser || !hasDriveAccess()) return 0;
+  if (!navigator.onLine || !auth.currentUser || !hasCloudStorageAccess()) return 0;
   const queued = await getQueuedSyncItems();
   let syncedCount = 0;
   for (const item of queued) {
-    if (!hasDriveAccess()) break;
+    if (!hasCloudStorageAccess()) break;
     if (item.session.supervisorUid !== auth.currentUser.uid) continue;
     try {
-      await writeSessionToDrive(item.session);
+      await writeSessionToCloud(item.session);
       await syncOutletOpenIssues(item.session);
       await saveLocalSession({ ...item.session, syncStatus: 'synced' });
       await removeQueuedSyncItem(item.id);
       await invalidateCachePrefix(`admin_date_${item.session.inspectionDate}_`);
       syncedCount++;
     } catch (err) {
-      if (isDriveAuthError(err)) break;
-      console.error('Failed to drain sync item to Google Drive:', item.id, err);
+      if (isCloudStorageAuthError(err)) break;
+      console.error('Failed to drain sync item to Cloud Storage:', item.id, err);
     }
   }
   return syncedCount;
@@ -852,7 +846,7 @@ export async function loadSupervisorOutletSessionsPage(params: {
     supervisorUid,
     outletId,
     dateFilter,
-    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize = DEFAULT_CLOUD_PAGE_SIZE,
     pageToken = null,
     forceRefresh = false,
   } = params;
@@ -863,7 +857,7 @@ export async function loadSupervisorOutletSessionsPage(params: {
     localRows = localRows.filter((s) => s.inspectionDate === cleanDate);
   }
 
-  if (!navigator.onLine || !hasDriveAccess()) {
+  if (!navigator.onLine || !hasCloudStorageAccess()) {
     return { items: localRows, nextPageToken: null };
   }
 
@@ -879,29 +873,46 @@ export async function loadSupervisorOutletSessionsPage(params: {
   }
 
   try {
-    const { files, nextPageToken } = await listDriveFilesPaginated({
-      namePrefix: cleanDate ? `session__${cleanDate}__` : 'session__',
-      nameContains: `__${outletId}__`,
-      pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
-      pageToken,
-    });
-
     const merged = new Map<string, InspectionSessionRecord>();
     for (const s of localRows) {
       merged.set(s.id, s);
     }
 
-    for (const file of files) {
-      const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
-      const existing = merged.get(expectedId);
-      if (existing?.syncStatus === 'pending_sync') continue;
+    let nextPageToken: string | null = null;
+    if (cleanDate) {
+      for (const batch of ['morning', 'evening'] as const) {
+        const expectedId = `${cleanDate}__${outletId}__${batch}`;
+        if (merged.get(expectedId)?.syncStatus === 'pending_sync') continue;
+        const remote = await readCloudJsonByName<Partial<InspectionSessionRecord>>(
+          sessionCloudFileName(expectedId)
+        );
+        if (remote) {
+          const norm = normalizeSessionRecord(remote.data, expectedId);
+          await saveLocalSession(norm);
+          await rememberCloudFileModified(remote.file);
+          merged.set(norm.id, norm);
+        }
+      }
+    } else {
+      const listed = await listCloudObjectsPaginated({
+        folderPath: `${GCS_ROOT_PREFIX}/sessions_by_outlet/${outletId}`,
+        pageSize: Math.min(MAX_CLOUD_PAGE_SIZE, pageSize),
+        pageToken,
+      });
+      nextPageToken = listed.nextPageToken;
 
-      if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-        const remote = await readDriveJsonFile<Partial<InspectionSessionRecord>>(file.id);
-        const norm = normalizeSessionRecord(remote, expectedId);
-        await saveLocalSession(norm);
-        await rememberDriveFileModified(file);
-        merged.set(norm.id, norm);
+      for (const file of listed.files) {
+        const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
+        const existing = merged.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readCloudJsonFile<Partial<InspectionSessionRecord>>(file.id);
+          const norm = normalizeSessionRecord(remote, expectedId);
+          await saveLocalSession(norm);
+          await rememberCloudFileModified(file);
+          merged.set(norm.id, norm);
+        }
       }
     }
 
@@ -925,8 +936,8 @@ export async function loadSupervisorOutletSessionsPage(params: {
 
     return { items: filtered, nextPageToken };
   } catch (error) {
-    if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-      console.warn('Supervisor session sync from Google Drive fell back to local cache:', error);
+    if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+      console.warn('Supervisor session sync from Cloud Storage fell back to local cache:', error);
     }
     return { items: localRows, nextPageToken: null };
   }
@@ -947,7 +958,7 @@ export function subscribeSupervisorOutletSessions(
     const { items } = await loadSupervisorOutletSessionsPage({
       supervisorUid,
       outletId,
-      pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+      pageSize: DEFAULT_CLOUD_PAGE_SIZE,
     });
     if (active) {
       onUpdate(items);
@@ -971,7 +982,7 @@ export async function loadAdminSessionsPage(params: {
   const {
     inspectionDate,
     outletId,
-    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize = DEFAULT_CLOUD_PAGE_SIZE,
     pageToken = null,
     forceRefresh = false,
   } = params;
@@ -982,7 +993,7 @@ export async function loadAdminSessionsPage(params: {
     localRows = localRows.filter((s) => s.outletId === cleanOutlet);
   }
 
-  if (!navigator.onLine || !hasDriveAccess()) {
+  if (!navigator.onLine || !hasCloudStorageAccess()) {
     return { items: localRows, nextPageToken: null };
   }
 
@@ -1002,29 +1013,46 @@ export async function loadAdminSessionsPage(params: {
   }
 
   try {
-    const { files, nextPageToken } = await listDriveFilesPaginated({
-      namePrefix: `session__${inspectionDate}__`,
-      nameContains: cleanOutlet ? `__${cleanOutlet}__` : undefined,
-      pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
-      pageToken,
-    });
-
     const merged = new Map<string, InspectionSessionRecord>();
     for (const row of localRows) {
       merged.set(row.id, row);
     }
 
-    for (const file of files) {
-      const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
-      const existing = merged.get(expectedId);
-      if (existing?.syncStatus === 'pending_sync') continue;
+    let nextPageToken: string | null = null;
+    if (cleanOutlet) {
+      for (const batch of ['morning', 'evening'] as const) {
+        const expectedId = `${inspectionDate}__${cleanOutlet}__${batch}`;
+        if (merged.get(expectedId)?.syncStatus === 'pending_sync') continue;
+        const remote = await readCloudJsonByName<Partial<InspectionSessionRecord>>(
+          sessionCloudFileName(expectedId)
+        );
+        if (remote) {
+          const norm = normalizeSessionRecord(remote.data, expectedId);
+          await saveLocalSession(norm);
+          await rememberCloudFileModified(remote.file);
+          merged.set(norm.id, norm);
+        }
+      }
+    } else {
+      const listed = await listCloudObjectsPaginated({
+        folderPath: `${GCS_ROOT_PREFIX}/sessions_by_date/${inspectionDate}`,
+        pageSize: Math.min(MAX_CLOUD_PAGE_SIZE, pageSize),
+        pageToken,
+      });
+      nextPageToken = listed.nextPageToken;
 
-      if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-        const remote = await readDriveJsonFile<Partial<InspectionSessionRecord>>(file.id);
-        const norm = normalizeSessionRecord(remote, expectedId);
-        await saveLocalSession(norm);
-        await rememberDriveFileModified(file);
-        merged.set(norm.id, norm);
+      for (const file of listed.files) {
+        const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
+        const existing = merged.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
+
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readCloudJsonFile<Partial<InspectionSessionRecord>>(file.id);
+          const norm = normalizeSessionRecord(remote, expectedId);
+          await saveLocalSession(norm);
+          await rememberCloudFileModified(file);
+          merged.set(norm.id, norm);
+        }
       }
     }
 
@@ -1040,8 +1068,8 @@ export async function loadAdminSessionsPage(params: {
     );
     return { items: filtered, nextPageToken };
   } catch (error) {
-    if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-      console.warn('Admin sessions Drive fetch fell back to local cache:', error);
+    if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+      console.warn('Admin sessions Cloud Storage fetch fell back to local cache:', error);
     }
     return { items: localRows, nextPageToken: null };
   }
@@ -1055,7 +1083,7 @@ export async function refreshAdminSessionsByDate(
   const { items } = await loadAdminSessionsPage({
     inspectionDate,
     outletId,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
     forceRefresh,
   });
   return items;
@@ -1075,7 +1103,7 @@ export function subscribeAdminSessionsByDate(
       ? cached.filter((s) => s.outletId === cleanOutlet)
       : cached;
     onUpdate(filteredCached);
-    if (!navigator.onLine || !hasDriveAccess()) return;
+    if (!navigator.onLine || !hasCloudStorageAccess()) return;
     const updated = await refreshAdminSessionsByDate(
       inspectionDate,
       false,
@@ -1118,7 +1146,7 @@ export async function reopenLockedSession(
     status: 'reopened',
     reopenHistory: nextHistory,
     updatedAtIso: reopenEntry.reopenedAtIso,
-    syncStatus: navigator.onLine && hasDriveAccess() ? 'synced' : 'pending_sync',
+    syncStatus: navigator.onLine && hasCloudStorageAccess() ? 'synced' : 'pending_sync',
   };
 
   await invalidateCachePrefix(`admin_date_${session.inspectionDate}_`);
@@ -1126,15 +1154,15 @@ export async function reopenLockedSession(
   await invalidateCacheKey(`session_check_${session.id}_at`);
   await saveLocalSession(updated);
 
-  if (navigator.onLine && hasDriveAccess()) {
+  if (navigator.onLine && hasCloudStorageAccess()) {
     try {
-      const file = await upsertDriveJsonFile(sessionDriveFileName(session.id), updated, {
+      const file = await upsertCloudJsonFile(sessionCloudFileName(session.id), updated, {
         kind: 'inspection_session',
         inspectionDate: updated.inspectionDate,
         outletId: updated.outletId,
         supervisorUid: updated.supervisorUid,
       });
-      await rememberDriveFileModified(file);
+      await rememberCloudFileModified(file);
     } catch {
       await saveLocalSession({ ...updated, syncStatus: 'pending_sync' });
       await queueSessionForSync({ ...updated, syncStatus: 'pending_sync' });

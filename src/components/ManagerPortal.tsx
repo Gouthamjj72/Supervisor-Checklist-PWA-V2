@@ -6,7 +6,6 @@ import {
   Calendar,
   CheckCircle2,
   ClipboardList,
-  HardDrive,
   KeyRound,
   LogOut,
   MessageSquareWarning,
@@ -19,9 +18,11 @@ import {
 import { PORTAL_LOGIN_CODE } from '../data/checklists';
 import { subscribeOpenIssues } from '../services/auditService';
 import {
-  signInWithGoogleAndDrive,
+  ParsedGoogleAuthError,
+  parseGoogleAuthError,
+  signInWithGoogle,
   signOutGoogle,
-  subscribeDriveToken,
+  subscribeCloudAuth,
 } from '../services/firebase';
 import {
   createShopComplaint,
@@ -45,6 +46,7 @@ import { AssignedTasksBanner } from './AssignedTasksBanner';
 import { ConfirmActionModal } from './ConfirmActionModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { MultiPhotoEvidenceEditor } from './MultiPhotoEvidenceEditor';
+import { OAuthErrorNotice } from './OAuthErrorNotice';
 
 interface ManagerPortalProps {
   firebaseUser: User | null;
@@ -103,7 +105,9 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
   const [managerSession, setManagerSession] = useState<ManagerSession | null>(null);
   const [managerNameInput, setManagerNameInput] = useState('');
   const [loginCodeInput, setLoginCodeInput] = useState('');
-  const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
+  const [parsedAuthError, setParsedAuthError] =
+    useState<ParsedGoogleAuthError | null>(null);
+  const [offlineStaffMode, setOfflineStaffMode] = useState(false);
 
   const [openIssues, setOpenIssues] = useState<OutletOpenIssues | null>(null);
   const [dateFilter, setDateFilter] = useState<string>('');
@@ -137,7 +141,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [toastMsg, setToastMsg] = useState('');
-  const [driveConnected, setDriveConnected] = useState(false);
+  const [cloudConnected, setCloudConnected] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     description: string;
@@ -147,25 +151,29 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    return subscribeDriveToken(setDriveConnected);
+    return subscribeCloudAuth(setCloudConnected);
   }, []);
 
   useEffect(() => {
-    if (!firebaseUser) {
-      setManagerSession(null);
-      setLoginCodeInput('');
+    if (firebaseUser) {
+      setOfflineStaffMode(false);
+      setParsedAuthError(null);
+      if (managerSession && managerSession.uid !== firebaseUser.uid) {
+        setManagerSession(null);
+        setLoginCodeInput('');
+      }
+      if (!managerNameInput.trim()) {
+        setManagerNameInput(
+          firebaseUser.displayName || firebaseUser.email?.split('@')[0] || ''
+        );
+      }
       return;
     }
-    if (managerSession && managerSession.uid !== firebaseUser.uid) {
+    if (!offlineStaffMode && managerSession) {
       setManagerSession(null);
       setLoginCodeInput('');
     }
-    if (!managerNameInput.trim()) {
-      setManagerNameInput(
-        firebaseUser.displayName || firebaseUser.email?.split('@')[0] || ''
-      );
-    }
-  }, [firebaseUser, managerSession, managerNameInput]);
+  }, [firebaseUser, offlineStaffMode, managerSession, managerNameInput]);
 
   useEffect(() => {
     if (!selectedOutletId && outlets.length > 0) {
@@ -190,7 +198,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     firebaseUser?.displayName ||
     firebaseUser?.email ||
     'Manager';
-  const actorEmail = firebaseUser?.email || '';
+  const actorEmail = firebaseUser?.email || managerSession?.email || '';
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -199,15 +207,15 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
 
   // Subscribe to carried-forward open issues for selected outlet
   useEffect(() => {
-    if (!selectedOutlet?.id || !firebaseUser || (!embeddedInAdmin && !managerSession)) {
+    if (!selectedOutlet?.id || (!embeddedInAdmin && !managerSession)) {
       return;
     }
     return subscribeOpenIssues(selectedOutlet.id, setOpenIssues);
-  }, [selectedOutlet?.id, firebaseUser, embeddedInAdmin, managerSession]);
+  }, [selectedOutlet?.id, embeddedInAdmin, managerSession]);
 
   const refreshOutletWorkspace = useCallback(
     async (forceRefresh = false) => {
-      if (!selectedOutlet?.id || !firebaseUser || (!embeddedInAdmin && !managerSession)) {
+      if (!selectedOutlet?.id || (!embeddedInAdmin && !managerSession)) {
         return;
       }
       setLoading(true);
@@ -246,12 +254,12 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
         setLoading(false);
       }
     },
-    [selectedOutlet?.id, dateFilter, firebaseUser, embeddedInAdmin, managerSession]
+    [selectedOutlet?.id, dateFilter, embeddedInAdmin, managerSession]
   );
 
   useEffect(() => {
     refreshOutletWorkspace(false);
-  }, [refreshOutletWorkspace, driveConnected]);
+  }, [refreshOutletWorkspace, cloudConnected]);
 
   const handleLoadMoreResolutions = async () => {
     if (!selectedOutlet?.id || !resolutionsNextToken || loadingMoreResolutions) return;
@@ -306,17 +314,11 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     }
     setAuthLoading(true);
     setErrorMsg('');
-    setUnauthorizedDomain(null);
+    setParsedAuthError(null);
     try {
-      await signInWithGoogleAndDrive();
+      await signInWithGoogle();
     } catch (err: unknown) {
-      const fbErr = err as { code?: string; message?: string };
-      if (fbErr?.code === 'auth/unauthorized-domain') {
-        setUnauthorizedDomain(window.location.hostname);
-        setErrorMsg('This preview domain needs to be authorized in Firebase Auth.');
-      } else {
-        setErrorMsg(fbErr?.message || 'Google sign-in cancelled.');
-      }
+      setParsedAuthError(parseGoogleAuthError(err));
     } finally {
       setAuthLoading(false);
     }
@@ -328,8 +330,8 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
       setErrorMsg('Please select a shop before auditing.');
       return;
     }
-    if (!firebaseUser) {
-      setErrorMsg('Please sign in with Google first.');
+    if (!firebaseUser && !offlineStaffMode) {
+      setErrorMsg('Please sign in with Google or continue with Offline Staff Code.');
       return;
     }
     if (!managerNameInput.trim()) {
@@ -342,8 +344,8 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     }
     setErrorMsg('');
     setManagerSession({
-      uid: firebaseUser.uid,
-      email: firebaseUser.email || '',
+      uid: firebaseUser?.uid || `local_mgr_${Date.now()}`,
+      email: firebaseUser?.email || 'offline-staff@local',
       managerName: managerNameInput.trim(),
       authenticatedAtIso: new Date().toISOString(),
     });
@@ -591,7 +593,11 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
       setResolvingKey(null);
       setWorkDoneNotes('');
       setWorkDonePhotos([]);
-      showToast(`Saved to Google Drive · Work Done -> Pass: ${resolution.workDoneSummary}`);
+      showToast(
+        resolution.syncStatus === 'synced'
+          ? `Saved to Google Cloud Storage · Work Done -> Pass: ${resolution.workDoneSummary}`
+          : `Saved locally on device · Work Done -> Pass: ${resolution.workDoneSummary}`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not save Work Done resolution.'
@@ -604,9 +610,9 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
   const handleConfirmWorkDone = (issue: PendingIssueCard) => {
     if (!selectedOutlet) return;
     setConfirmAction({
-      title: 'Confirm Work Done & Update Google Drive?',
-      description: `Mark "${issue.title}" at ${selectedOutlet.name} as Work Done -> PASS. This saves a resolution record and updates the outlet's open issues and matching inspection sessions in Google Drive.`,
-      confirmLabel: 'Confirm & Save to Drive',
+      title: 'Confirm Work Done & Update Cloud Storage?',
+      description: `Mark "${issue.title}" at ${selectedOutlet.name} as Work Done -> PASS. This saves a resolution record and updates the outlet's open issues and matching inspection sessions in Google Cloud Storage.`,
+      confirmLabel: 'Confirm & Save to Cloud',
       tone: 'emerald',
       run: () => executeConfirmWorkDone(issue),
     });
@@ -632,7 +638,11 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
       setCmpRemarks('');
       setCmpPhotos([]);
       setShowNewComplaint(false);
-      showToast('Shop complaint saved to Google Drive.');
+      showToast(
+        created.syncStatus === 'synced'
+          ? 'Shop complaint saved to Google Cloud Storage.'
+          : 'Shop complaint saved locally on device.'
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not log shop complaint.'
@@ -646,9 +656,9 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     e.preventDefault();
     if (!selectedOutlet) return;
     setConfirmAction({
-      title: 'Save Shop Complaint to Google Drive?',
-      description: `Log "${cmpTitle.trim()}" (${cmpCategory}) for ${selectedOutlet.name} with ${cmpPhotos.length} attached photo(s) in Google Drive.`,
-      confirmLabel: 'Save Complaint to Drive',
+      title: 'Save Shop Complaint to Cloud Storage?',
+      description: `Log "${cmpTitle.trim()}" (${cmpCategory}) for ${selectedOutlet.name} with ${cmpPhotos.length} attached photo(s) in Google Cloud Storage.`,
+      confirmLabel: 'Save Complaint to Cloud',
       tone: 'primary',
       run: executeCreateComplaint,
     });
@@ -670,7 +680,11 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
       setClosingComplaintId(null);
       setCmpCloseNotes('');
       setCmpClosePhotos([]);
-      showToast(`Complaint "${updated.title}" marked Work Done in Google Drive.`);
+      showToast(
+        updated.syncStatus === 'synced'
+          ? `Complaint "${updated.title}" marked Work Done in Google Cloud Storage.`
+          : `Complaint "${updated.title}" marked Work Done locally on device.`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not close shop complaint.'
@@ -682,16 +696,16 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
 
   const handleResolveComplaint = (complaint: ShopComplaintRecord) => {
     setConfirmAction({
-      title: 'Close Complaint as Work Done in Google Drive?',
-      description: `Update "${complaint.title}" at ${selectedOutlet?.name || complaint.outletName} to WORK DONE and overwrite its complaint file in Google Drive.`,
-      confirmLabel: 'Update & Save to Drive',
+      title: 'Close Complaint as Work Done in Cloud Storage?',
+      description: `Update "${complaint.title}" at ${selectedOutlet?.name || complaint.outletName} to WORK DONE and update its complaint record in Google Cloud Storage.`,
+      confirmLabel: 'Update & Save to Cloud',
       tone: 'emerald',
       run: () => executeResolveComplaint(complaint),
     });
   };
 
-  // Pre-audit Login Gate (Select Shop + Google Sign-In + Manager Name + Login Code)
-  if (!firebaseUser || (!embeddedInAdmin && !managerSession)) {
+  // Pre-audit Login Gate (Select Shop + Google Sign-In/Offline Mode + Manager Name + Login Code)
+  if (!embeddedInAdmin && !managerSession) {
     return (
       <div className="min-h-screen bg-[#FAF9F6] flex flex-col justify-center px-4 py-10">
         <div className="mx-auto w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm space-y-6">
@@ -734,20 +748,13 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
             </select>
           </div>
 
-          {!firebaseUser ? (
+          {!firebaseUser && !offlineStaffMode ? (
             <div className="space-y-4">
+              {parsedAuthError && <OAuthErrorNotice error={parsedAuthError} />}
               {errorMsg && (
                 <p className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-medium text-red-700">
                   {errorMsg}
                 </p>
-              )}
-              {unauthorizedDomain && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 space-y-1">
-                  <p className="font-semibold">Add authorized domain in Firebase Auth:</p>
-                  <code className="block rounded bg-white px-2 py-1 font-mono text-[11px] break-all">
-                    {unauthorizedDomain}
-                  </code>
-                </div>
               )}
               <GoogleSignInButton
                 onClick={handleGoogleSignIn}
@@ -755,41 +762,59 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
                 label={authLoading ? 'Signing in…' : 'Step 2 · Sign in with Google'}
                 className="w-full"
               />
+              <button
+                type="button"
+                disabled={!selectedOutletId}
+                onClick={() => {
+                  setOfflineStaffMode(true);
+                  setErrorMsg('');
+                }}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-60 transition-colors"
+              >
+                Continue Offline with Staff Code (Saves on Device)
+              </button>
             </div>
           ) : (
             <form onSubmit={handleUnlockManager} className="space-y-4">
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
-                <div className="min-w-0">
-                  <span className="text-slate-500 block">Signed in account</span>
-                  <span className="font-semibold text-slate-900 truncate block">
-                    {firebaseUser.email || firebaseUser.displayName}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManagerSession(null);
-                    setLoginCodeInput('');
-                    void signOutGoogle();
-                  }}
-                  className="shrink-0 font-semibold text-emerald-700 hover:underline"
-                >
-                  Switch
-                </button>
-              </div>
-
-              {!driveConnected && (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 space-y-2 text-xs text-emerald-950">
-                  <div className="flex items-center gap-2 font-semibold">
-                    <HardDrive className="h-4 w-4 shrink-0 text-emerald-700" />
-                    <span>Connect Google Drive to sync manager updates</span>
+              {firebaseUser ? (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <span className="text-slate-500 block">Signed in account</span>
+                    <span className="font-semibold text-slate-900 truncate block">
+                      {firebaseUser.email || firebaseUser.displayName}
+                    </span>
                   </div>
-                  <GoogleSignInButton
-                    onClick={handleGoogleSignIn}
-                    disabled={authLoading}
-                    label={authLoading ? 'Connecting…' : 'Connect Google Drive'}
-                    className="w-full !min-h-[40px] !text-xs"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManagerSession(null);
+                      setLoginCodeInput('');
+                      setOfflineStaffMode(false);
+                      void signOutGoogle();
+                    }}
+                    className="shrink-0 font-semibold text-emerald-700 hover:underline"
+                  >
+                    Switch
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-950">
+                  <div className="min-w-0">
+                    <span className="font-semibold block">Offline Staff Mode</span>
+                    <span className="text-[11px] text-emerald-800 block">
+                      Saves locally on this device; syncs when signed in with Google.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOfflineStaffMode(false);
+                      setErrorMsg('');
+                    }}
+                    className="shrink-0 font-semibold text-emerald-800 hover:underline"
+                  >
+                    Use Google
+                  </button>
                 </div>
               )}
 
@@ -945,7 +970,11 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
                 onClick={() => {
                   setManagerSession(null);
                   setLoginCodeInput('');
-                  void signOutGoogle();
+                  setOfflineStaffMode(false);
+                  setParsedAuthError(null);
+                  if (firebaseUser) {
+                    void signOutGoogle();
+                  }
                 }}
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
@@ -1547,7 +1576,7 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
         open={Boolean(confirmAction)}
         title={confirmAction?.title || ''}
         description={confirmAction?.description || ''}
-        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Drive'}
+        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Cloud'}
         tone={confirmAction?.tone || 'emerald'}
         busy={saving}
         onConfirm={async () => {

@@ -1,18 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  AlertCircle,
   ArrowLeft,
   Check,
-  HardDrive,
   LogOut,
 } from 'lucide-react';
 import {
-  signInWithGoogleAndDrive,
+  ParsedGoogleAuthError,
+  parseGoogleAuthError,
+  signInWithGoogle,
   signOutGoogle,
-  subscribeDriveToken,
 } from '../services/firebase';
 import { Outlet, SupervisorUser } from '../types/audit';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { OAuthErrorNotice } from './OAuthErrorNotice';
 
 interface UserAuthAndGateProps {
   supervisor: SupervisorUser | null;
@@ -28,57 +28,24 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
   onSelectOutletContinue,
 }) => {
   const [signingIn, setSigningIn] = useState(false);
-  const [authError, setAuthError] = useState('');
-  const [unauthorizedDomain, setUnauthorizedDomain] = useState('');
-  const [domainCopied, setDomainCopied] = useState(false);
+  const [authError, setAuthError] = useState<ParsedGoogleAuthError | null>(null);
   const [chosenOutletId, setChosenOutletId] = useState<string>('');
-  const [driveConnected, setDriveConnected] = useState(false);
-
-  useEffect(() => {
-    return subscribeDriveToken(setDriveConnected);
-  }, []);
 
   const handleGoogleSignIn = async () => {
-    setAuthError('');
-    setUnauthorizedDomain('');
+    setAuthError(null);
     setSigningIn(true);
     try {
-      await signInWithGoogleAndDrive();
+      await signInWithGoogle();
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
-        const host = typeof window !== 'undefined' ? window.location.hostname : '';
-        setUnauthorizedDomain(host);
-        setAuthError(
-          `This web app domain (${host}) is not yet authorized for Firebase Google Sign-In.`
-        );
-      } else if (code === 'auth/popup-closed-by-user' || msg.includes('popup-closed')) {
-        setAuthError('Sign-in popup was closed. Please complete Google Sign-In to continue.');
-      } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
-        setAuthError('Sign-in popup was blocked by the browser. Please allow popups for this site and try again.');
-      } else {
-        setAuthError(msg);
-      }
+      setAuthError(parseGoogleAuthError(err));
     } finally {
       setSigningIn(false);
     }
   };
 
-  const handleCopyDomain = async () => {
-    if (!unauthorizedDomain) return;
-    try {
-      await navigator.clipboard.writeText(unauthorizedDomain);
-      setDomainCopied(true);
-      setTimeout(() => setDomainCopied(false), 2000);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
-
   const selectedOutlet = outlets.find((o) => o.id === chosenOutletId);
 
-  // Step 1: Mandatory Google Sign-In with Google Drive Cloud Storage access
+  // Step 1: Mandatory Google Sign-In for Google Cloud Storage sync
   if (!supervisor) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col">
@@ -116,34 +83,12 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
               Supervisor Sign In
             </h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-              Sign in with your Google account and grant Google Drive access to sync daily outlet inspections to cloud storage.
+              Sign in with your Google account to sync daily outlet inspections securely to Google Cloud Storage.
             </p>
 
             {authError && (
-              <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-800 space-y-2">
-                <div className="flex items-start gap-2.5">
-                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
-                  <span>{authError}</span>
-                </div>
-                {unauthorizedDomain && (
-                  <div className="pl-6 space-y-2 text-xs text-red-700">
-                    <p>
-                      Add this domain in <strong>Firebase Console → Authentication → Settings → Authorized domains</strong>:
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <code className="flex-1 rounded-lg bg-white border border-red-200 px-2.5 py-1.5 font-mono text-[11px] text-slate-900 truncate">
-                        {unauthorizedDomain}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={handleCopyDomain}
-                        className="shrink-0 rounded-lg bg-red-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-red-700"
-                      >
-                        {domainCopied ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                  </div>
-                )}
+              <div className="mt-4">
+                <OAuthErrorNotice error={authError} />
               </div>
             )}
 
@@ -193,23 +138,6 @@ export const UserAuthAndGate: React.FC<UserAuthAndGateProps> = ({
       </header>
 
       <main className="mx-auto w-full max-w-4xl flex-1 px-4 py-6 pb-28 sm:px-8 space-y-4">
-        {!driveConnected && (
-          <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-start gap-2.5 text-xs text-amber-950">
-              <HardDrive className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
-              <span>
-                Connect Google Drive to sync outlets, reminders, and inspection reports to cloud storage.
-              </span>
-            </div>
-            <GoogleSignInButton
-              onClick={handleGoogleSignIn}
-              disabled={signingIn}
-              label={signingIn ? 'Connecting…' : 'Connect Google Drive'}
-              className="!min-h-[38px] !px-3.5 !py-1.5 !text-xs shrink-0"
-            />
-          </div>
-        )}
-
         <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4 text-sm text-sky-900">
           Choose <strong>one outlet</strong> for this inspection session. Once you tap <strong>Continue</strong>, your workspace locks strictly to that shop.
         </div>

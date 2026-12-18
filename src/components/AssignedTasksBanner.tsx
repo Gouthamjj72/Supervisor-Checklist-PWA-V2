@@ -300,20 +300,20 @@ export const AssignedTasksBanner: React.FC<AssignedTasksBannerProps> = ({
         open={Boolean(pendingConfirm)}
         title={
           pendingConfirm?.status === 'completed'
-            ? 'Mark Task Completed in Google Drive?'
-            : 'Start Assigned Task in Google Drive?'
+            ? 'Mark Task Completed in Cloud Storage?'
+            : 'Start Assigned Task in Cloud Storage?'
         }
         description={
           pendingConfirm
             ? `This will update "${pendingConfirm.task.title}" (${pendingConfirm.task.targetScopeName}) to "${
                 pendingConfirm.status === 'completed' ? 'Completed' : 'In Progress'
-              }" and sync the update to Google Drive.`
+              }" and sync the update to Google Cloud Storage.`
             : ''
         }
         confirmLabel={
           pendingConfirm?.status === 'completed'
             ? 'Save Completed Status'
-            : 'Confirm & Update Drive'
+            : 'Confirm & Update Cloud'
         }
         tone={pendingConfirm?.status === 'completed' ? 'emerald' : 'amber'}
         busy={Boolean(pendingConfirm && busyId === pendingConfirm.task.id)}

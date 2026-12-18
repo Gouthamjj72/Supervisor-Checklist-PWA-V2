@@ -1,11 +1,9 @@
 import { useEffect, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { HardDrive, X } from 'lucide-react';
 import { DEFAULT_OUTLETS } from './data/checklists';
 import { AdminPortal } from './components/AdminPortal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FactoryPortal } from './components/FactoryPortal';
-import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { ManagerPortal } from './components/ManagerPortal';
 import { RoleSelectionScreen } from './components/RoleSelectionScreen';
 import { UserAuthAndGate } from './components/UserAuthAndGate';
@@ -17,8 +15,7 @@ import {
 } from './services/auditService';
 import {
   auth,
-  signInWithGoogleAndDrive,
-  subscribeDriveToken,
+  subscribeCloudAuth,
 } from './services/firebase';
 import {
   getAppState,
@@ -35,18 +32,11 @@ export default function App() {
   const [supervisor, setSupervisor] = useState<SupervisorUser | null>(null);
   const [outlets, setOutlets] = useState<Outlet[]>(DEFAULT_OUTLETS);
   const [lockedOutlet, setLockedOutlet] = useState<Outlet | null>(null);
-  const [driveConnected, setDriveConnected] = useState(false);
-  const [drivePromptDismissed, setDrivePromptDismissed] = useState(false);
-  const [connectingDrive, setConnectingDrive] = useState(false);
-  const [driveError, setDriveError] = useState('');
+  const [cloudConnected, setCloudConnected] = useState(false);
 
   useEffect(() => {
-    return subscribeDriveToken((connected) => {
-      setDriveConnected(connected);
-      if (connected) {
-        setDrivePromptDismissed(false);
-        setDriveError('');
-      }
+    return subscribeCloudAuth((connected) => {
+      setCloudConnected(connected);
     });
   }, []);
 
@@ -100,20 +90,20 @@ export default function App() {
     };
   }, [supervisor?.uid, outlets]);
 
-  // Subscribe to shared outlets list (15 defaults + custom additions) and refresh once Drive connects
+  // Subscribe to shared outlets list (15 defaults + custom additions) and refresh once Cloud auth connects
   useEffect(() => {
     const unsub = subscribeOutlets((merged) => {
       setOutlets(merged);
     });
     return () => unsub();
-  }, [driveConnected]);
+  }, [cloudConnected]);
 
-  // Auto-drain offline sync queue whenever online & Google Drive is connected
+  // Auto-drain offline sync queue whenever online & Google Cloud Storage auth is active
   useEffect(() => {
-    if (isOnline && driveConnected && firebaseUser) {
+    if (isOnline && cloudConnected && firebaseUser) {
       drainPendingSyncQueue().catch(console.error);
     }
-  }, [isOnline, driveConnected, firebaseUser]);
+  }, [isOnline, cloudConnected, firebaseUser]);
 
   const handleSelectOutletContinue = async (outlet: Outlet) => {
     if (supervisor) {
@@ -130,55 +120,8 @@ export default function App() {
     setPortalMode('role_select');
   };
 
-  const handleReconnectDrive = async () => {
-    setConnectingDrive(true);
-    setDriveError('');
-    try {
-      await signInWithGoogleAndDrive();
-    } catch (err) {
-      setDriveError(
-        err instanceof Error ? err.message : 'Could not connect Google Drive.'
-      );
-    } finally {
-      setConnectingDrive(false);
-    }
-  };
-
   return (
     <ErrorBoundary>
-      {firebaseUser && !driveConnected && isOnline && !drivePromptDismissed && (
-        <div className="border-b border-sky-200 bg-sky-50 px-4 py-2.5 text-xs text-sky-950">
-          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <HardDrive className="h-4 w-4 shrink-0 text-sky-700" />
-              <span>
-                {driveError ? (
-                  <span className="font-semibold text-red-700">{driveError}</span>
-                ) : (
-                  'Google Drive cloud sync paused after page reload. Connect Google Drive to sync reports across devices.'
-                )}
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <GoogleSignInButton
-                onClick={handleReconnectDrive}
-                disabled={connectingDrive}
-                label={connectingDrive ? 'Connecting…' : 'Connect Google Drive'}
-                className="!min-h-[34px] !px-3 !py-1 !text-[11px]"
-              />
-              <button
-                type="button"
-                onClick={() => setDrivePromptDismissed(true)}
-                className="rounded p-1 text-sky-800 hover:bg-sky-200/60"
-                aria-label="Dismiss Drive sync notice"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {portalMode === 'role_select' && (
         <RoleSelectionScreen
           onSelectUser={() => setPortalMode('user')}

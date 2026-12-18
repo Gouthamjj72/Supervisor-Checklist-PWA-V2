@@ -8,20 +8,21 @@ import {
   ShopComplaintRecord,
 } from '../types/audit';
 import { computeSessionSummary } from '../utils/sessionDiff';
-import { openIssuesDriveFileName, sessionDriveFileName } from './auditService';
+import { openIssuesCloudFileName, sessionCloudFileName } from './auditService';
 import {
-  DEFAULT_DRIVE_PAGE_SIZE,
-  DriveFileMeta,
-  isDriveAuthError,
-  listDriveFilesPaginated,
-  MAX_DRIVE_PAGE_SIZE,
-  readDriveJsonByName,
-  readDriveJsonFile,
-  upsertDriveJsonFile,
-} from './driveStorageService';
+  CloudFileMeta,
+  DEFAULT_CLOUD_PAGE_SIZE,
+  GCS_ROOT_PREFIX,
+  isCloudStorageAuthError,
+  listCloudObjectsPaginated,
+  MAX_CLOUD_PAGE_SIZE,
+  readCloudJsonByName,
+  readCloudJsonFile,
+  upsertCloudJsonFile,
+} from './cloudStorageService';
 import {
   auth,
-  hasDriveAccess,
+  hasCloudStorageAccess,
   isTransientOfflineError,
 } from './firebase';
 import {
@@ -47,28 +48,28 @@ import {
 
 const MANAGER_CACHE_TTL_MS = 3 * 60 * 1000;
 
-export function resolutionDriveFileName(outletId: string, id: string): string {
+export function resolutionCloudFileName(outletId: string, id: string): string {
   return `mgr_res__${outletId}__${id}.json`;
 }
 
-export function complaintDriveFileName(outletId: string, id: string): string {
+export function complaintCloudFileName(outletId: string, id: string): string {
   return `complaint__${outletId}__${id}.json`;
 }
 
-async function shouldDownloadDriveFile(
-  file: DriveFileMeta,
+async function shouldDownloadCloudFile(
+  file: CloudFileMeta,
   hasLocalRecord: boolean,
   forceRefresh = false
 ): Promise<boolean> {
   if (forceRefresh || !hasLocalRecord) return true;
   if (!file.modifiedTime) return true;
-  const knownMod = await getAppState(`drive_mod_${file.id}`);
+  const knownMod = await getAppState(`gcs_mod_${file.name}`);
   return knownMod !== file.modifiedTime;
 }
 
-async function rememberDriveFileModified(file: DriveFileMeta): Promise<void> {
+async function rememberCloudFileModified(file: CloudFileMeta): Promise<void> {
   if (file.modifiedTime) {
-    await setAppState(`drive_mod_${file.id}`, file.modifiedTime);
+    await setAppState(`gcs_mod_${file.name}`, file.modifiedTime);
   }
 }
 
@@ -76,24 +77,6 @@ function getCutoffDateString(daysAgo: number): string {
   const d = new Date();
   d.setDate(d.getDate() - daysAgo);
   return d.toISOString().slice(0, 10);
-}
-
-function buildDateModifiedWindow(dateFilter?: string): {
-  modifiedAfterIso?: string;
-  modifiedBeforeIso?: string;
-} {
-  const clean = dateFilter?.trim();
-  if (!clean || !/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
-    return {};
-  }
-  const base = new Date(`${clean}T00:00:00.000Z`);
-  if (Number.isNaN(base.getTime())) return {};
-  const start = new Date(base.getTime() - 24 * 60 * 60 * 1000);
-  const end = new Date(base.getTime() + 48 * 60 * 60 * 1000);
-  return {
-    modifiedAfterIso: start.toISOString(),
-    modifiedBeforeIso: end.toISOString(),
-  };
 }
 
 export interface PaginatedListResult<T> {
@@ -224,7 +207,7 @@ export async function loadOutletSessionsForManagerPage(params: {
   const {
     outletId,
     dateFilter,
-    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize = DEFAULT_CLOUD_PAGE_SIZE,
     pageToken = null,
     forceRefresh = false,
   } = params;
@@ -248,30 +231,63 @@ export async function loadOutletSessionsForManagerPage(params: {
     (localRows.length > 0 || hasSyncedBefore) &&
     (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
 
-  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
+  if (navigator.onLine && hasCloudStorageAccess() && !skipCloud) {
     try {
       const recentCutoff = getCutoffDateString(7);
-      const { files, nextPageToken } = await listDriveFilesPaginated({
-        namePrefix: cleanDate ? `session__${cleanDate}__` : 'session__',
-        nameContains: `__${outletId}__`,
-        pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
-        pageToken,
-      });
-
       const map = new Map<string, InspectionSessionRecord>();
       localRows.forEach((r) => map.set(r.id, r));
+
+      if (cleanDate) {
+        const expectedIds = [
+          `${cleanDate}__${outletId}__morning`,
+          `${cleanDate}__${outletId}__evening`,
+        ];
+        const results = await Promise.all(
+          expectedIds.map(async (id) => {
+            const existing = map.get(id);
+            if (existing?.syncStatus === 'pending_sync') return null;
+            return readCloudJsonByName<Partial<InspectionSessionRecord>>(
+              sessionCloudFileName(id)
+            );
+          })
+        );
+        for (let i = 0; i < results.length; i++) {
+          const remote = results[i];
+          if (!remote) continue;
+          const norm = normalizeSession(remote.data, expectedIds[i]);
+          await saveLocalSession(norm);
+          await rememberCloudFileModified(remote.file);
+          map.set(norm.id, norm);
+        }
+        await markCacheFresh(cacheKey);
+        await setAppState(`${cacheKey}_synced`, '1');
+        const items = Array.from(map.values())
+          .filter((r) => r.inspectionDate === cleanDate)
+          .sort(
+            (a, b) =>
+              b.inspectionDate.localeCompare(a.inspectionDate) ||
+              b.batchType.localeCompare(a.batchType)
+          );
+        return { items, nextPageToken: null };
+      }
+
+      const { files, nextPageToken } = await listCloudObjectsPaginated({
+        folderPath: `${GCS_ROOT_PREFIX}/sessions_by_outlet/${outletId}`,
+        pageSize: Math.min(MAX_CLOUD_PAGE_SIZE, pageSize),
+        pageToken,
+      });
 
       for (const file of files) {
         const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
         const existing = map.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
-        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-          const remote = await readDriveJsonFile<Partial<InspectionSessionRecord>>(file.id);
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readCloudJsonFile<Partial<InspectionSessionRecord>>(file.id);
           const norm = normalizeSession(remote, expectedId);
-          if (cleanDate ? norm.inspectionDate === cleanDate : norm.inspectionDate >= recentCutoff) {
+          if (norm.inspectionDate >= recentCutoff) {
             await saveLocalSession(norm);
-            await rememberDriveFileModified(file);
+            await rememberCloudFileModified(file);
             map.set(norm.id, norm);
           }
         }
@@ -281,17 +297,15 @@ export async function loadOutletSessionsForManagerPage(params: {
         await markCacheFresh(cacheKey);
         await setAppState(`${cacheKey}_synced`, '1');
       }
-      const items = Array.from(map.values())
-        .filter((r) => !cleanDate || r.inspectionDate === cleanDate)
-        .sort(
-          (a, b) =>
-            b.inspectionDate.localeCompare(a.inspectionDate) ||
-            b.batchType.localeCompare(a.batchType)
-        );
+      const items = Array.from(map.values()).sort(
+        (a, b) =>
+          b.inspectionDate.localeCompare(a.inspectionDate) ||
+          b.batchType.localeCompare(a.batchType)
+      );
       return { items, nextPageToken };
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not load sessions for manager from Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load sessions for manager from Google Cloud Storage:', error);
       }
     }
   }
@@ -307,7 +321,7 @@ export async function loadOutletSessionsForManager(
     outletId,
     dateFilter: options?.dateFilter,
     forceRefresh: options?.forceRefresh,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
 }
@@ -322,7 +336,7 @@ export async function loadManagerResolutionsPage(params: {
   const {
     outletId,
     dateFilter,
-    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize = DEFAULT_CLOUD_PAGE_SIZE,
     pageToken = null,
     forceRefresh = false,
   } = params;
@@ -348,13 +362,11 @@ export async function loadManagerResolutionsPage(params: {
     (localRows.length > 0 || hasSyncedBefore) &&
     (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
 
-  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
+  if (navigator.onLine && hasCloudStorageAccess() && !skipCloud) {
     try {
-      const windowBounds = buildDateModifiedWindow(cleanDate);
-      const { files, nextPageToken } = await listDriveFilesPaginated({
-        namePrefix: `mgr_res__${outletId}__`,
-        ...windowBounds,
-        pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
+      const { files, nextPageToken } = await listCloudObjectsPaginated({
+        folderPath: `${GCS_ROOT_PREFIX}/manager_resolutions_by_outlet/${outletId}`,
+        pageSize: Math.min(MAX_CLOUD_PAGE_SIZE, pageSize),
         pageToken,
       });
 
@@ -367,11 +379,11 @@ export async function loadManagerResolutionsPage(params: {
         const existing = map.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
-        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-          const remote = await readDriveJsonFile<Partial<ManagerWorkResolution>>(file.id);
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readCloudJsonFile<Partial<ManagerWorkResolution>>(file.id);
           const norm = normalizeResolution(remote, expectedId);
           await saveLocalManagerResolution(norm);
-          await rememberDriveFileModified(file);
+          await rememberCloudFileModified(file);
           map.set(norm.id, norm);
         }
       }
@@ -390,8 +402,8 @@ export async function loadManagerResolutionsPage(params: {
         .sort((a, b) => b.resolvedAtIso.localeCompare(a.resolvedAtIso));
       return { items, nextPageToken };
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not fetch manager resolutions from Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not fetch manager resolutions from Google Cloud Storage:', error);
       }
     }
   }
@@ -407,7 +419,7 @@ export async function loadManagerResolutions(
     outletId,
     dateFilter: options?.dateFilter,
     forceRefresh: options?.forceRefresh,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
 }
@@ -422,7 +434,7 @@ export async function loadShopComplaintsPage(params: {
   const {
     outletId,
     dateFilter,
-    pageSize = DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize = DEFAULT_CLOUD_PAGE_SIZE,
     pageToken = null,
     forceRefresh = false,
   } = params;
@@ -446,13 +458,11 @@ export async function loadShopComplaintsPage(params: {
     (localRows.length > 0 || hasSyncedBefore) &&
     (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
 
-  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
+  if (navigator.onLine && hasCloudStorageAccess() && !skipCloud) {
     try {
-      const windowBounds = buildDateModifiedWindow(cleanDate);
-      const { files, nextPageToken } = await listDriveFilesPaginated({
-        namePrefix: `complaint__${outletId}__`,
-        ...windowBounds,
-        pageSize: Math.min(MAX_DRIVE_PAGE_SIZE, pageSize),
+      const { files, nextPageToken } = await listCloudObjectsPaginated({
+        folderPath: `${GCS_ROOT_PREFIX}/complaints_by_outlet/${outletId}`,
+        pageSize: Math.min(MAX_CLOUD_PAGE_SIZE, pageSize),
         pageToken,
       });
 
@@ -465,11 +475,11 @@ export async function loadShopComplaintsPage(params: {
         const existing = map.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
-        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-          const remote = await readDriveJsonFile<Partial<ShopComplaintRecord>>(file.id);
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readCloudJsonFile<Partial<ShopComplaintRecord>>(file.id);
           const norm = normalizeComplaint(remote, expectedId);
           await saveLocalShopComplaint(norm);
-          await rememberDriveFileModified(file);
+          await rememberCloudFileModified(file);
           map.set(norm.id, norm);
         }
       }
@@ -483,8 +493,8 @@ export async function loadShopComplaintsPage(params: {
         .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
       return { items, nextPageToken };
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not fetch shop complaints from Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not fetch shop complaints from Google Cloud Storage:', error);
       }
     }
   }
@@ -500,7 +510,7 @@ export async function loadShopComplaints(
     outletId,
     dateFilter: options?.dateFilter,
     forceRefresh: options?.forceRefresh,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
 }
@@ -535,9 +545,8 @@ export async function resolveOutletIssueAsWorkDone(params: {
     matchingSessions,
   } = params;
 
-  if (!auth.currentUser) {
-    throw new Error('Sign in with Google is required to mark issues as Work Done.');
-  }
+  const resolvedUid = auth.currentUser?.uid || 'offline_manager_staff';
+  const resolvedEmail = managerEmail || auth.currentUser?.email || 'offline-staff@local';
 
   const cleanDetails = (originalFailDetails || issueTitle).trim().slice(0, 320);
   const workDoneSummary = `Work done of (${cleanDetails})`;
@@ -548,7 +557,7 @@ export async function resolveOutletIssueAsWorkDone(params: {
   const cleanPhotos = cleanPhotoEvidences(photoEvidences);
   const resId = `res-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-  const canSyncCloud = navigator.onLine && hasDriveAccess();
+  const canSyncCloud = navigator.onLine && hasCloudStorageAccess();
   const resolution: ManagerWorkResolution = {
     id: resId,
     outletId,
@@ -560,9 +569,9 @@ export async function resolveOutletIssueAsWorkDone(params: {
     workDoneSummary: workDoneSummary.slice(0, 700),
     managerNotes: managerNotes.trim().slice(0, 600),
     photoEvidences: cleanPhotos,
-    managerUid: auth.currentUser.uid,
+    managerUid: resolvedUid,
     managerName: managerName.trim() || 'Manager',
-    managerEmail: managerEmail || auth.currentUser.email || '',
+    managerEmail: resolvedEmail,
     resolvedAtIso: nowIso,
     syncStatus: canSyncCloud ? 'synced' : 'pending_sync',
   };
@@ -571,18 +580,18 @@ export async function resolveOutletIssueAsWorkDone(params: {
   await invalidateCachePrefix(`mgr_res_${outletId}_`);
   await invalidateCachePrefix('admin_mgr_res_');
 
-  // 1) Save permanent manager resolution log to Google Drive
+  // 1) Save permanent manager resolution log to Google Cloud Storage
   if (canSyncCloud) {
     try {
-      const file = await upsertDriveJsonFile(
-        resolutionDriveFileName(outletId, resId),
+      const file = await upsertCloudJsonFile(
+        resolutionCloudFileName(outletId, resId),
         { ...resolution, syncStatus: 'synced' },
         {
           kind: 'manager_resolution',
           outletId,
         }
       );
-      await rememberDriveFileModified(file);
+      await rememberCloudFileModified(file);
     } catch {
       await saveLocalManagerResolution({ ...resolution, syncStatus: 'pending_sync' });
     }
@@ -679,8 +688,8 @@ export async function resolveOutletIssueAsWorkDone(params: {
 
     if (canSyncCloud) {
       try {
-        const file = await upsertDriveJsonFile(
-          sessionDriveFileName(session.id),
+        const file = await upsertCloudJsonFile(
+          sessionCloudFileName(session.id),
           { ...updatedSession, syncStatus: 'synced' },
           {
             kind: 'inspection_session',
@@ -689,7 +698,7 @@ export async function resolveOutletIssueAsWorkDone(params: {
             supervisorUid: updatedSession.supervisorUid,
           }
         );
-        await rememberDriveFileModified(file);
+        await rememberCloudFileModified(file);
       } catch {
         const pendingCopy: InspectionSessionRecord = {
           ...updatedSession,
@@ -713,8 +722,8 @@ export async function resolveOutletIssueAsWorkDone(params: {
   let remoteOpen: OutletOpenIssues | null = null;
   if (canSyncCloud) {
     try {
-      const found = await readDriveJsonByName<OutletOpenIssues>(
-        openIssuesDriveFileName(outletId)
+      const found = await readCloudJsonByName<OutletOpenIssues>(
+        openIssuesCloudFileName(outletId)
       );
       if (found) {
         remoteOpen = {
@@ -769,13 +778,13 @@ export async function resolveOutletIssueAsWorkDone(params: {
 
   if (canSyncCloud) {
     try {
-      await upsertDriveJsonFile(openIssuesDriveFileName(outletId), nextOpen, {
+      await upsertCloudJsonFile(openIssuesCloudFileName(outletId), nextOpen, {
         kind: 'open_issues',
         outletId,
       });
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not update open_issues on Google Drive after resolution:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not update open_issues on Google Cloud Storage after resolution:', error);
       }
     }
   }
@@ -793,9 +802,6 @@ export async function createShopComplaint(params: {
   createdByName: string;
   createdByEmail: string;
 }): Promise<ShopComplaintRecord> {
-  if (!auth.currentUser) {
-    throw new Error('Sign in with Google is required to log a shop complaint.');
-  }
   const cleanTitle = params.title.trim();
   const cleanRemarks = params.remarks.trim();
   if (cleanTitle.length < 2) {
@@ -807,7 +813,7 @@ export async function createShopComplaint(params: {
 
   const nowIso = new Date().toISOString();
   const id = `cmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const canSyncCloud = navigator.onLine && hasDriveAccess();
+  const canSyncCloud = navigator.onLine && hasCloudStorageAccess();
 
   const complaint: ShopComplaintRecord = {
     id,
@@ -818,9 +824,9 @@ export async function createShopComplaint(params: {
     remarks: cleanRemarks.slice(0, 600),
     photoEvidences: cleanPhotoEvidences(params.photoEvidences),
     status: 'open',
-    createdByUid: auth.currentUser.uid,
+    createdByUid: auth.currentUser?.uid || 'offline_manager_staff',
     createdByName: params.createdByName.trim() || 'Manager',
-    createdByEmail: params.createdByEmail || auth.currentUser.email || '',
+    createdByEmail: params.createdByEmail || auth.currentUser?.email || 'offline-staff@local',
     createdAtIso: nowIso,
     workDoneNotes: '',
     workDonePhotos: [],
@@ -833,15 +839,15 @@ export async function createShopComplaint(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertDriveJsonFile(
-        complaintDriveFileName(complaint.outletId, complaint.id),
+      const file = await upsertCloudJsonFile(
+        complaintCloudFileName(complaint.outletId, complaint.id),
         { ...complaint, syncStatus: 'synced' },
         {
           kind: 'shop_complaint',
           outletId: complaint.outletId,
         }
       );
-      await rememberDriveFileModified(file);
+      await rememberCloudFileModified(file);
     } catch {
       const pending = { ...complaint, syncStatus: 'pending_sync' as const };
       await saveLocalShopComplaint(pending);
@@ -858,16 +864,13 @@ export async function resolveShopComplaint(params: {
   workDonePhotos: PhotoEvidence[];
   resolvedByName: string;
 }): Promise<ShopComplaintRecord> {
-  if (!auth.currentUser) {
-    throw new Error('Sign in with Google is required to mark complaints as Work Done.');
-  }
   const cleanNotes = params.workDoneNotes.trim();
   if (!cleanNotes) {
     throw new Error('Please enter Work Done notes before closing the complaint.');
   }
 
   const nowIso = new Date().toISOString();
-  const canSyncCloud = navigator.onLine && hasDriveAccess();
+  const canSyncCloud = navigator.onLine && hasCloudStorageAccess();
   const updated: ShopComplaintRecord = {
     ...params.complaint,
     status: 'work_done',
@@ -884,15 +887,15 @@ export async function resolveShopComplaint(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertDriveJsonFile(
-        complaintDriveFileName(updated.outletId, updated.id),
+      const file = await upsertCloudJsonFile(
+        complaintCloudFileName(updated.outletId, updated.id),
         { ...updated, syncStatus: 'synced' },
         {
           kind: 'shop_complaint',
           outletId: updated.outletId,
         }
       );
-      await rememberDriveFileModified(file);
+      await rememberCloudFileModified(file);
     } catch {
       const pending = { ...updated, syncStatus: 'pending_sync' as const };
       await saveLocalShopComplaint(pending);
@@ -912,7 +915,7 @@ export async function loadAllOpenIssuesForAdminPage(options?: {
   forceRefresh?: boolean;
 }): Promise<PaginatedListResult<OutletOpenIssues>> {
   const outletId = options?.outletId && options.outletId !== 'all' ? options.outletId : '';
-  const pageSize = Math.min(MAX_DRIVE_PAGE_SIZE, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE);
+  const pageSize = Math.min(MAX_CLOUD_PAGE_SIZE, options?.pageSize ?? DEFAULT_CLOUD_PAGE_SIZE);
   const pageToken = options?.pageToken ?? null;
   const forceRefresh = Boolean(options?.forceRefresh);
 
@@ -936,11 +939,11 @@ export async function loadAllOpenIssuesForAdminPage(options?: {
     (localRows.length > 0 || hasSyncedBefore) &&
     (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
 
-  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
+  if (navigator.onLine && hasCloudStorageAccess() && !skipCloud) {
     try {
       if (outletId) {
-        const remote = await readDriveJsonByName<Partial<OutletOpenIssues>>(
-          openIssuesDriveFileName(outletId)
+        const remote = await readCloudJsonByName<Partial<OutletOpenIssues>>(
+          openIssuesCloudFileName(outletId)
         );
         await markCacheFresh(cacheKey);
         await setAppState(`${cacheKey}_synced`, '1');
@@ -961,12 +964,12 @@ export async function loadAllOpenIssuesForAdminPage(options?: {
             : [],
         };
         await saveCachedOpenIssues(parsed);
-        await rememberDriveFileModified(remote.file);
+        await rememberCloudFileModified(remote.file);
         return { items: [parsed], nextPageToken: null };
       }
 
-      const { files, nextPageToken } = await listDriveFilesPaginated({
-        namePrefix: 'open_issues__',
+      const { files, nextPageToken } = await listCloudObjectsPaginated({
+        folderPath: `${GCS_ROOT_PREFIX}/open_issues`,
         pageSize,
         pageToken,
       });
@@ -979,8 +982,8 @@ export async function loadAllOpenIssuesForAdminPage(options?: {
           .replace(/^open_issues__/, '')
           .replace(/\.json$/, '');
         const existing = map.get(expectedOutletId);
-        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-          const data = await readDriveJsonFile<Partial<OutletOpenIssues>>(file.id);
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const data = await readCloudJsonFile<Partial<OutletOpenIssues>>(file.id);
           const parsed: OutletOpenIssues = {
             outletId: String(data.outletId || expectedOutletId),
             updatedAtIso: String(data.updatedAtIso || new Date().toISOString()),
@@ -995,7 +998,7 @@ export async function loadAllOpenIssuesForAdminPage(options?: {
               : [],
           };
           await saveCachedOpenIssues(parsed);
-          await rememberDriveFileModified(file);
+          await rememberCloudFileModified(file);
           map.set(parsed.outletId, parsed);
         }
       }
@@ -1006,8 +1009,8 @@ export async function loadAllOpenIssuesForAdminPage(options?: {
       }
       return { items: Array.from(map.values()), nextPageToken };
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not load all outlet open issues from Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load all outlet open issues from Google Cloud Storage:', error);
       }
     }
   }
@@ -1022,7 +1025,7 @@ export async function loadAllOpenIssuesForAdmin(options?: {
   const { items } = await loadAllOpenIssuesForAdminPage({
     outletId: options?.outletId,
     forceRefresh: options?.forceRefresh,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
 }
@@ -1036,7 +1039,7 @@ export async function loadAllManagerResolutionsForAdminPage(options?: {
 }): Promise<PaginatedListResult<ManagerWorkResolution>> {
   const outletId = options?.outletId && options.outletId !== 'all' ? options.outletId : '';
   const cleanDate = options?.dateFilter?.trim() || '';
-  const pageSize = Math.min(MAX_DRIVE_PAGE_SIZE, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE);
+  const pageSize = Math.min(MAX_CLOUD_PAGE_SIZE, options?.pageSize ?? DEFAULT_CLOUD_PAGE_SIZE);
   const pageToken = options?.pageToken ?? null;
   const forceRefresh = Boolean(options?.forceRefresh);
 
@@ -1062,12 +1065,13 @@ export async function loadAllManagerResolutionsForAdminPage(options?: {
     (localRows.length > 0 || hasSyncedBefore) &&
     (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
 
-  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
+  if (navigator.onLine && hasCloudStorageAccess() && !skipCloud) {
     try {
-      const windowBounds = buildDateModifiedWindow(cleanDate);
-      const { files, nextPageToken } = await listDriveFilesPaginated({
-        namePrefix: outletId ? `mgr_res__${outletId}__` : 'mgr_res__',
-        ...windowBounds,
+      const folderPath = outletId
+        ? `${GCS_ROOT_PREFIX}/manager_resolutions_by_outlet/${outletId}`
+        : `${GCS_ROOT_PREFIX}/manager_resolutions_all`;
+      const { files, nextPageToken } = await listCloudObjectsPaginated({
+        folderPath,
         pageSize,
         pageToken,
       });
@@ -1081,11 +1085,11 @@ export async function loadAllManagerResolutionsForAdminPage(options?: {
         const existing = map.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
-        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-          const remote = await readDriveJsonFile<Partial<ManagerWorkResolution>>(file.id);
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readCloudJsonFile<Partial<ManagerWorkResolution>>(file.id);
           const norm = normalizeResolution(remote, expectedId);
           await saveLocalManagerResolution(norm);
-          await rememberDriveFileModified(file);
+          await rememberCloudFileModified(file);
           map.set(norm.id, norm);
         }
       }
@@ -1105,8 +1109,8 @@ export async function loadAllManagerResolutionsForAdminPage(options?: {
         .sort((a, b) => b.resolvedAtIso.localeCompare(a.resolvedAtIso));
       return { items, nextPageToken };
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not load all manager resolutions from Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load all manager resolutions from Google Cloud Storage:', error);
       }
     }
   }
@@ -1123,7 +1127,7 @@ export async function loadAllManagerResolutionsForAdmin(options?: {
     outletId: options?.outletId,
     dateFilter: options?.dateFilter,
     forceRefresh: options?.forceRefresh,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
 }
@@ -1137,7 +1141,7 @@ export async function loadAllShopComplaintsForAdminPage(options?: {
 }): Promise<PaginatedListResult<ShopComplaintRecord>> {
   const outletId = options?.outletId && options.outletId !== 'all' ? options.outletId : '';
   const cleanDate = options?.dateFilter?.trim() || '';
-  const pageSize = Math.min(MAX_DRIVE_PAGE_SIZE, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE);
+  const pageSize = Math.min(MAX_CLOUD_PAGE_SIZE, options?.pageSize ?? DEFAULT_CLOUD_PAGE_SIZE);
   const pageToken = options?.pageToken ?? null;
   const forceRefresh = Boolean(options?.forceRefresh);
 
@@ -1161,12 +1165,13 @@ export async function loadAllShopComplaintsForAdminPage(options?: {
     (localRows.length > 0 || hasSyncedBefore) &&
     (await isCacheFresh(cacheKey, MANAGER_CACHE_TTL_MS));
 
-  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
+  if (navigator.onLine && hasCloudStorageAccess() && !skipCloud) {
     try {
-      const windowBounds = buildDateModifiedWindow(cleanDate);
-      const { files, nextPageToken } = await listDriveFilesPaginated({
-        namePrefix: outletId ? `complaint__${outletId}__` : 'complaint__',
-        ...windowBounds,
+      const folderPath = outletId
+        ? `${GCS_ROOT_PREFIX}/complaints_by_outlet/${outletId}`
+        : `${GCS_ROOT_PREFIX}/complaints_all`;
+      const { files, nextPageToken } = await listCloudObjectsPaginated({
+        folderPath,
         pageSize,
         pageToken,
       });
@@ -1180,11 +1185,11 @@ export async function loadAllShopComplaintsForAdminPage(options?: {
         const existing = map.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
-        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-          const remote = await readDriveJsonFile<Partial<ShopComplaintRecord>>(file.id);
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readCloudJsonFile<Partial<ShopComplaintRecord>>(file.id);
           const norm = normalizeComplaint(remote, expectedId);
           await saveLocalShopComplaint(norm);
-          await rememberDriveFileModified(file);
+          await rememberCloudFileModified(file);
           map.set(norm.id, norm);
         }
       }
@@ -1202,8 +1207,8 @@ export async function loadAllShopComplaintsForAdminPage(options?: {
         .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
       return { items, nextPageToken };
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not load all shop complaints from Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load all shop complaints from Google Cloud Storage:', error);
       }
     }
   }
@@ -1220,7 +1225,7 @@ export async function loadAllShopComplaintsForAdmin(options?: {
     outletId: options?.outletId,
     dateFilter: options?.dateFilter,
     forceRefresh: options?.forceRefresh,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
 }

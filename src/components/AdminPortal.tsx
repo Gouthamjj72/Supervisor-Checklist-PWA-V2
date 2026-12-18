@@ -9,11 +9,11 @@ import {
   ChevronRight,
   ClipboardList,
   Clock,
+  Cloud,
   Edit3,
   ExternalLink,
   Factory,
   FileText,
-  HardDrive,
   Lock,
   LogOut,
   Plus,
@@ -40,16 +40,21 @@ import {
   reopenLockedSession,
 } from '../services/auditService';
 import {
-  DRIVE_ROOT_FOLDER_NAME,
-  getDriveFolderShareUrl,
-  getSavedCustomDriveFolderId,
-  setCustomDriveFolderId,
-} from '../services/driveStorageService';
+  GCS_ROOT_PREFIX,
+  getEffectiveGcsBucketName,
+  getGcsBucketConsoleUrl,
+  getSavedCustomGcsBucket,
+  setCustomGcsBucket,
+  testCloudStorageConnection,
+} from '../services/cloudStorageService';
 import {
   auth,
-  signInWithGoogleAndDrive,
+  FIREBASE_STORAGE_CONSOLE_URL,
+  ParsedGoogleAuthError,
+  parseGoogleAuthError,
+  signInWithGoogle,
   signOutGoogle,
-  subscribeDriveToken,
+  subscribeCloudAuth,
 } from '../services/firebase';
 import {
   AdminSession,
@@ -71,6 +76,7 @@ import { AdminManagerTrackerView } from './AdminManagerTrackerView';
 import { AssignWorkModal } from './AssignWorkModal';
 import { ConfirmActionModal } from './ConfirmActionModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { OAuthErrorNotice } from './OAuthErrorNotice';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ShopAuditReportView } from './ShopAuditReportView';
 import { WorkAssignmentsPanel } from './WorkAssignmentsPanel';
@@ -95,9 +101,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   // Google Auth state for Admin
   const [firebaseUser, setFirebaseUser] = useState<User | null>(auth.currentUser);
   const [signingInGoogle, setSigningInGoogle] = useState(false);
-  const [googleAuthError, setGoogleAuthError] = useState('');
-  const [unauthorizedDomain, setUnauthorizedDomain] = useState('');
-  const [domainCopied, setDomainCopied] = useState(false);
+  const [googleAuthError, setGoogleAuthError] =
+    useState<ParsedGoogleAuthError | null>(null);
 
   // Admin session state (Google Sign-In + Manager Name + Management PIN — never show default PIN text)
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
@@ -158,18 +163,20 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [assignPrefill, setAssignPrefill] =
     useState<WorkAssignmentDraftPrefill | null>(null);
 
-  // Google Drive Cloud Storage modal & folder sharing state
-  const [driveConnected, setDriveConnected] = useState(false);
-  const [driveModalOpen, setDriveModalOpen] = useState(false);
-  const [driveFolderUrl, setDriveFolderUrl] = useState<string | null>(null);
-  const [customFolderInput, setCustomFolderInput] = useState('');
-  const [savingFolder, setSavingFolder] = useState(false);
-  const [driveModalError, setDriveModalError] = useState('');
-  const [driveModalSuccess, setDriveModalSuccess] = useState('');
+  // Google Cloud Storage modal & bucket settings state
+  const [cloudConnected, setCloudConnected] = useState(false);
+  const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [activeBucketName, setActiveBucketName] = useState('');
+  const [bucketConsoleUrl, setBucketConsoleUrl] = useState<string | null>(null);
+  const [customBucketInput, setCustomBucketInput] = useState('');
+  const [savingBucket, setSavingBucket] = useState(false);
+  const [testingBucket, setTestingBucket] = useState(false);
+  const [cloudModalError, setCloudModalError] = useState('');
+  const [cloudModalSuccess, setCloudModalSuccess] = useState('');
   const [confirmAddShopOpen, setConfirmAddShopOpen] = useState(false);
 
   useEffect(() => {
-    return subscribeDriveToken(setDriveConnected);
+    return subscribeCloudAuth(setCloudConnected);
   }, []);
 
   // Keep Google Auth state synced
@@ -195,7 +202,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   }, [outlets, selectedOutletId]);
 
-  // Load sessions from Google Drive (limit 50 + pagination) + IndexedDB for selectedDate & outletFilter
+  // Load sessions from Google Cloud Storage (limit 50 + pagination) + IndexedDB for selectedDate & outletFilter
   useEffect(() => {
     if (!adminSession) return;
     let active = true;
@@ -216,7 +223,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     return () => {
       active = false;
     };
-  }, [adminSession, selectedDate, outletFilter, driveConnected]);
+  }, [adminSession, selectedDate, outletFilter, cloudConnected]);
 
   const handleManualRefreshSessions = async () => {
     if (!adminSession) return;
@@ -293,7 +300,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     if (!adminSession) return;
     refreshAssignments(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adminSession, driveConnected]);
+  }, [adminSession, cloudConnected]);
 
   const selectAdminWorkspace = (tab: AdminWorkspaceTab) => {
     setVisitedWorkspaces((prev) => {
@@ -310,49 +317,75 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     setAssignModalOpen(true);
   };
 
-  const handleOpenDriveModal = async () => {
-    setDriveModalOpen(true);
-    setDriveModalError('');
-    setDriveModalSuccess('');
+  const handleOpenCloudModal = async () => {
+    setCloudModalOpen(true);
+    setCloudModalError('');
+    setCloudModalSuccess('');
     try {
-      const [savedId, url] = await Promise.all([
-        getSavedCustomDriveFolderId(),
-        getDriveFolderShareUrl(),
+      const [savedBucket, effective, url] = await Promise.all([
+        getSavedCustomGcsBucket(),
+        getEffectiveGcsBucketName(),
+        getGcsBucketConsoleUrl(),
       ]);
-      setCustomFolderInput(savedId);
-      setDriveFolderUrl(url);
+      setCustomBucketInput(savedBucket);
+      setActiveBucketName(effective);
+      setBucketConsoleUrl(url);
     } catch (err) {
-      setDriveModalError(
-        err instanceof Error ? err.message : 'Could not inspect Google Drive folder.'
+      setCloudModalError(
+        err instanceof Error ? err.message : 'Could not inspect Google Cloud Storage bucket.'
       );
     }
   };
 
-  const handleSaveCustomDriveFolder = async (e: React.FormEvent) => {
+  const handleSaveCustomBucket = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSavingFolder(true);
-    setDriveModalError('');
-    setDriveModalSuccess('');
+    setSavingBucket(true);
+    setCloudModalError('');
+    setCloudModalSuccess('');
     try {
-      const saved = await setCustomDriveFolderId(customFolderInput);
-      const url = await getDriveFolderShareUrl();
-      setCustomFolderInput(saved);
-      setDriveFolderUrl(url);
-      setDriveModalSuccess(
+      const saved = await setCustomGcsBucket(customBucketInput);
+      const [effective, url] = await Promise.all([
+        getEffectiveGcsBucketName(),
+        getGcsBucketConsoleUrl(),
+      ]);
+      setCustomBucketInput(saved);
+      setActiveBucketName(effective);
+      setBucketConsoleUrl(url);
+      setCloudModalSuccess(
         saved
-          ? 'Shared Google Drive folder linked! Refreshing audit records…'
-          : 'Reverted to automatic SRLB_Audit_Cloud_Storage folder.'
+          ? `Linked custom GCS bucket "${saved}". Refreshing cloud records…`
+          : `Reverted to default bucket "${effective}".`
       );
       await Promise.all([
         handleManualRefreshSessions(),
         refreshAssignments(true),
       ]);
     } catch (err) {
-      setDriveModalError(
-        err instanceof Error ? err.message : 'Could not save Google Drive folder ID.'
+      setCloudModalError(
+        err instanceof Error ? err.message : 'Could not save Google Cloud Storage bucket.'
       );
     } finally {
-      setSavingFolder(false);
+      setSavingBucket(false);
+    }
+  };
+
+  const handleTestCloudStorage = async () => {
+    setTestingBucket(true);
+    setCloudModalError('');
+    setCloudModalSuccess('');
+    try {
+      const result = await testCloudStorageConnection();
+      if (result.ok) {
+        setCloudModalSuccess(result.message);
+      } else {
+        setCloudModalError(result.message);
+      }
+    } catch (err) {
+      setCloudModalError(
+        err instanceof Error ? err.message : 'Cloud Storage test failed.'
+      );
+    } finally {
+      setTestingBucket(false);
     }
   };
 
@@ -374,40 +407,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   }, [sessionsForDate]);
 
   const handleGoogleSignIn = async () => {
-    setGoogleAuthError('');
-    setUnauthorizedDomain('');
+    setGoogleAuthError(null);
     setSigningInGoogle(true);
     try {
-      await signInWithGoogleAndDrive();
+      await signInWithGoogle();
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
-        const host = typeof window !== 'undefined' ? window.location.hostname : '';
-        setUnauthorizedDomain(host);
-        setGoogleAuthError(
-          `This web app domain (${host}) is not yet authorized for Firebase Google Sign-In.`
-        );
-      } else if (code === 'auth/popup-closed-by-user' || msg.includes('popup-closed')) {
-        setGoogleAuthError('Sign-in popup was closed. Please complete Google Sign-In to continue.');
-      } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
-        setGoogleAuthError('Sign-in popup was blocked by the browser. Please allow popups and try again.');
-      } else {
-        setGoogleAuthError(msg);
-      }
+      setGoogleAuthError(parseGoogleAuthError(err));
     } finally {
       setSigningInGoogle(false);
-    }
-  };
-
-  const handleCopyDomain = async () => {
-    if (!unauthorizedDomain) return;
-    try {
-      await navigator.clipboard.writeText(unauthorizedDomain);
-      setDomainCopied(true);
-      setTimeout(() => setDomainCopied(false), 2000);
-    } catch {
-      // ignore clipboard errors
     }
   };
 
@@ -472,7 +479,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       setShowAddShop(false);
       setConfirmAddShopOpen(false);
       setSelectedOutletId(created.id);
-      setShopSuccess(`Added "${created.name}" and synced outlets.json to Google Drive.`);
+      setShopSuccess(`Added "${created.name}" and synced outlets.json to Google Cloud Storage.`);
     } catch (err) {
       setConfirmAddShopOpen(false);
       setShopError(err instanceof Error ? err.message : 'Failed to add shop.');
@@ -643,33 +650,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </p>
             </div>
 
-            {googleAuthError && (
-              <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-800 space-y-2">
-                <div className="flex items-start gap-2.5">
-                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
-                  <span>{googleAuthError}</span>
-                </div>
-                {unauthorizedDomain && (
-                  <div className="pl-6 space-y-2 text-xs text-red-700">
-                    <p>
-                      Add this domain in <strong>Firebase Console → Authentication → Settings → Authorized domains</strong>:
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <code className="flex-1 rounded-lg bg-white border border-red-200 px-2.5 py-1.5 font-mono text-[11px] text-slate-900 truncate">
-                        {unauthorizedDomain}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={handleCopyDomain}
-                        className="shrink-0 rounded-lg bg-red-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-red-700"
-                      >
-                        {domainCopied ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
+            {googleAuthError && <OAuthErrorNotice error={googleAuthError} />}
 
             {!firebaseUser ? (
               <GoogleSignInButton
@@ -697,21 +678,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     Switch
                   </button>
                 </div>
-
-                {!driveConnected && (
-                  <div className="rounded-xl border border-red-200 bg-red-50 p-3 space-y-2 text-xs text-red-950">
-                    <div className="flex items-center gap-2 font-semibold">
-                      <HardDrive className="h-4 w-4 shrink-0 text-red-600" />
-                      <span>Connect Google Drive to sync cloud audit files</span>
-                    </div>
-                    <GoogleSignInButton
-                      onClick={handleGoogleSignIn}
-                      disabled={signingInGoogle}
-                      label={signingInGoogle ? 'Connecting…' : 'Connect Google Drive'}
-                      className="w-full !min-h-[40px] !text-xs"
-                    />
-                  </div>
-                )}
 
                 {loginError && (
                   <div className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-800">
@@ -781,7 +747,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 SRLB Management Tracker
               </span>
               <span className="text-xs text-slate-500 block truncate">
-                Manager: {adminSession.managerName} ({adminSession.email}) · Google Drive Cloud
+                Manager: {adminSession.managerName} ({adminSession.email}) · Google Cloud Storage
               </span>
             </div>
           </div>
@@ -796,15 +762,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             <PWAInstallButton variant="red" />
             <button
               type="button"
-              onClick={() => void handleOpenDriveModal()}
+              onClick={() => void handleOpenCloudModal()}
               className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold ${
-                driveConnected
+                cloudConnected
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
                   : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
               }`}
             >
-              <HardDrive className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Drive Cloud</span>
+              <Cloud className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Cloud Storage</span>
             </button>
             <button
               type="button"
@@ -995,7 +961,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingSessions ? 'animate-spin' : ''}`} />
-              Sync Drive
+              Sync Cloud
             </button>
             <button
               type="button"
@@ -1327,7 +1293,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             </div>
             <p className="text-sm text-slate-600">
-              This will permanently delete the submitted checklist report from Google Drive Cloud Storage and Management Tracker.
+              This will permanently delete the submitted checklist report from Google Cloud Storage and Management Tracker.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -1454,102 +1420,123 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </form>
         </div>
       )}
-      {/* Google Drive Cloud Storage & Shared Folder Modal */}
-      {driveModalOpen && (
+      {/* Google Cloud Storage Bucket Settings & Status Modal */}
+      {cloudModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="font-display text-lg font-bold text-slate-900 flex items-center gap-2">
-                  <HardDrive className="h-5 w-5 text-red-600" />
-                  Google Drive Cloud Storage
+                  <Cloud className="h-5 w-5 text-red-600" />
+                  Google Cloud Storage
                 </h3>
                 <p className="mt-1 text-xs text-slate-500">
-                  Folder: <strong>{DRIVE_ROOT_FOLDER_NAME}</strong> · All audit logs, photos, complaints, and assignments are stored directly in Google Drive.
+                  Prefix: <strong>{GCS_ROOT_PREFIX}/</strong> · All audit logs, photos, complaints, and assignments sync directly to Google Cloud Storage.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setDriveModalOpen(false)}
+                onClick={() => setCloudModalOpen(false)}
                 className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            {!driveConnected ? (
+            {!cloudConnected ? (
               <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3">
                 <p className="text-xs text-amber-950">
-                  Connect Google Drive to view or configure your shared team storage folder.
+                  Sign in with Google to verify or configure your Google Cloud Storage bucket.
                 </p>
                 <GoogleSignInButton
                   onClick={handleGoogleSignIn}
                   disabled={signingInGoogle}
-                  label={signingInGoogle ? 'Connecting…' : 'Connect Google Drive'}
+                  label={signingInGoogle ? 'Signing in…' : 'Sign in with Google'}
                   className="w-full"
                 />
               </div>
             ) : (
               <>
-                {driveFolderUrl && (
-                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs text-emerald-950">
-                      <span className="font-semibold block">Active Cloud Storage Folder</span>
-                      <span className="text-[11px] text-emerald-800">
-                        Share this folder in Google Drive with Supervisors &amp; Managers so all portals sync to the same folder.
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-emerald-950 min-w-0">
+                      <span className="font-semibold block">Active Cloud Storage Bucket</span>
+                      <span className="text-[11px] font-mono text-emerald-900 break-all">
+                        {activeBucketName}
                       </span>
                     </div>
+                    {bucketConsoleUrl && (
+                      <a
+                        href={bucketConsoleUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 shrink-0"
+                      >
+                        Open GCS Bucket
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-emerald-200/70">
+                    <button
+                      type="button"
+                      disabled={testingBucket}
+                      onClick={() => void handleTestCloudStorage()}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-xs font-semibold text-emerald-900 hover:bg-emerald-100/60 disabled:opacity-50"
+                    >
+                      {testingBucket ? 'Testing Connection…' : 'Test Cloud Storage Connection'}
+                    </button>
                     <a
-                      href={driveFolderUrl}
+                      href={FIREBASE_STORAGE_CONSOLE_URL}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 shrink-0"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-900 underline"
                     >
-                      Open in Drive
-                      <ExternalLink className="h-3.5 w-3.5" />
+                      Firebase Storage Console
+                      <ExternalLink className="h-3 w-3" />
                     </a>
                   </div>
-                )}
+                </div>
 
-                <form onSubmit={handleSaveCustomDriveFolder} className="space-y-3">
+                <form onSubmit={handleSaveCustomBucket} className="space-y-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Shared Google Drive Folder ID or URL (Optional)
+                      Custom Google Cloud Storage Bucket Name (Optional)
                     </label>
                     <input
                       type="text"
-                      value={customFolderInput}
-                      onChange={(e) => setCustomFolderInput(e.target.value)}
-                      placeholder="Paste shared Drive folder URL or ID (leave blank for default)"
+                      value={customBucketInput}
+                      onChange={(e) => setCustomBucketInput(e.target.value)}
+                      placeholder="Leave blank for default project bucket (e.g. my-gcs-bucket)"
                       className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
                     />
                   </div>
 
-                  {driveModalError && (
+                  {cloudModalError && (
                     <p className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
-                      {driveModalError}
+                      {cloudModalError}
                     </p>
                   )}
-                  {driveModalSuccess && (
+                  {cloudModalSuccess && (
                     <p className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800">
-                      {driveModalSuccess}
+                      {cloudModalSuccess}
                     </p>
                   )}
 
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
-                      onClick={() => setDriveModalOpen(false)}
+                      onClick={() => setCloudModalOpen(false)}
                       className="min-h-[42px] rounded-xl border border-slate-200 px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                     >
                       Close
                     </button>
                     <button
                       type="submit"
-                      disabled={savingFolder}
+                      disabled={savingBucket}
                       className="min-h-[42px] rounded-xl bg-red-600 px-5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
                     >
-                      {savingFolder ? 'Linking…' : 'Save Folder Link'}
+                      {savingBucket ? 'Saving…' : 'Save Bucket Setting'}
                     </button>
                   </div>
                 </form>
@@ -1561,9 +1548,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
       <ConfirmActionModal
         open={confirmAddShopOpen}
-        title="Add New Outlet to Google Drive?"
-        description={`Add "${newShopName.trim()}" to the outlets directory and update outlets.json in Google Drive for all portals.`}
-        confirmLabel="Add Shop & Save to Drive"
+        title="Add New Outlet to Cloud Storage?"
+        description={`Add "${newShopName.trim()}" to the outlets directory and update outlets.json in Google Cloud Storage for all portals.`}
+        confirmLabel="Add Shop & Save to Cloud"
         tone="danger"
         busy={addingShop}
         onConfirm={executeAddShop}

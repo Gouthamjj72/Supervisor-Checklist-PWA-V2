@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, HardDriveUpload, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Cloud, Trash2, X } from 'lucide-react';
 
 interface ConfirmActionModalProps {
   open: boolean;
@@ -17,7 +17,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   open,
   title,
   description,
-  confirmLabel = 'Confirm & Save to Drive',
+  confirmLabel = 'Confirm & Save to Cloud',
   cancelLabel = 'Cancel',
   tone = 'primary',
   busy = false,
@@ -61,7 +61,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
               ) : tone === 'amber' ? (
                 <AlertTriangle className="h-5 w-5" />
               ) : (
-                <HardDriveUpload className="h-5 w-5" />
+                <Cloud className="h-5 w-5" />
               )}
             </div>
             <div>

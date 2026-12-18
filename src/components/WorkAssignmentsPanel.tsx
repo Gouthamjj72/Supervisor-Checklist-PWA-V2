@@ -418,7 +418,7 @@ export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
                         onClick={() => handleDelete(a.id)}
                         className="rounded-xl bg-red-600 px-3 py-2 text-xs font-semibold text-white hover:bg-red-700"
                       >
-                        Delete from Drive
+                        Delete from Cloud
                       </button>
                       <button
                         type="button"
@@ -465,13 +465,13 @@ export const WorkAssignmentsPanel: React.FC<WorkAssignmentsPanelProps> = ({
           pendingStatusChange
             ? `This will update "${pendingStatusChange.assignment.title}" (${pendingStatusChange.assignment.targetScopeName}) to "${
                 pendingStatusChange.nextStatus === 'completed' ? 'Completed' : 'Assigned'
-              }" in Google Drive.`
+              }" in Google Cloud Storage.`
             : ''
         }
         confirmLabel={
           pendingStatusChange?.nextStatus === 'completed'
-            ? 'Confirm & Save to Drive'
-            : 'Reopen & Save to Drive'
+            ? 'Confirm & Save to Cloud'
+            : 'Reopen & Save to Cloud'
         }
         tone={pendingStatusChange?.nextStatus === 'completed' ? 'emerald' : 'amber'}
         busy={Boolean(

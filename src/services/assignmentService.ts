@@ -5,18 +5,19 @@ import {
   WorkAssignmentStatus,
 } from '../types/audit';
 import {
-  DEFAULT_DRIVE_PAGE_SIZE,
-  deleteDriveFileByName,
-  DriveFileMeta,
-  isDriveAuthError,
-  listDriveFilesPaginated,
-  MAX_DRIVE_PAGE_SIZE,
-  readDriveJsonFile,
-  upsertDriveJsonFile,
-} from './driveStorageService';
+  CloudFileMeta,
+  DEFAULT_CLOUD_PAGE_SIZE,
+  deleteCloudFileByName,
+  GCS_ROOT_PREFIX,
+  isCloudStorageAuthError,
+  listCloudObjectsPaginated,
+  MAX_CLOUD_PAGE_SIZE,
+  readCloudJsonFile,
+  upsertCloudJsonFile,
+} from './cloudStorageService';
 import {
   auth,
-  hasDriveAccess,
+  hasCloudStorageAccess,
   isTransientOfflineError,
 } from './firebase';
 import {
@@ -32,27 +33,27 @@ import {
 
 const ASSIGNMENTS_TTL_MS = 3 * 60 * 1000;
 
-export function assignmentDriveFileName(
+export function assignmentCloudFileName(
   portal: WorkAssignmentPortal,
   id: string
 ): string {
   return `assignment__${portal}__${id}.json`;
 }
 
-async function shouldDownloadDriveFile(
-  file: DriveFileMeta,
+async function shouldDownloadCloudFile(
+  file: CloudFileMeta,
   hasLocalRecord: boolean,
   forceRefresh = false
 ): Promise<boolean> {
   if (forceRefresh || !hasLocalRecord) return true;
   if (!file.modifiedTime) return true;
-  const knownMod = await getAppState(`drive_mod_${file.id}`);
+  const knownMod = await getAppState(`gcs_mod_${file.name}`);
   return knownMod !== file.modifiedTime;
 }
 
-async function rememberDriveFileModified(file: DriveFileMeta): Promise<void> {
+async function rememberCloudFileModified(file: CloudFileMeta): Promise<void> {
   if (file.modifiedTime) {
-    await setAppState(`drive_mod_${file.id}`, file.modifiedTime);
+    await setAppState(`gcs_mod_${file.name}`, file.modifiedTime);
   }
 }
 
@@ -111,8 +112,8 @@ export async function loadWorkAssignmentsPage(options?: {
   const scopeId = options?.scopeId && options.scopeId !== 'all' ? options.scopeId : undefined;
   const cleanDate = options?.dateFilter?.trim() || '';
   const pageSize = Math.min(
-    MAX_DRIVE_PAGE_SIZE,
-    Math.max(1, options?.pageSize ?? DEFAULT_DRIVE_PAGE_SIZE)
+    MAX_CLOUD_PAGE_SIZE,
+    Math.max(1, options?.pageSize ?? DEFAULT_CLOUD_PAGE_SIZE)
   );
   const pageToken = options?.pageToken ?? null;
   const forceRefresh = Boolean(options?.forceRefresh);
@@ -152,10 +153,14 @@ export async function loadWorkAssignmentsPage(options?: {
     (localRows.length > 0 || hasSyncedBefore) &&
     (await isCacheFresh(cacheKey, ASSIGNMENTS_TTL_MS));
 
-  if (navigator.onLine && hasDriveAccess() && !skipCloud) {
+  if (navigator.onLine && hasCloudStorageAccess() && !skipCloud) {
     try {
-      const { files, nextPageToken } = await listDriveFilesPaginated({
-        namePrefix: portal ? `assignment__${portal}__` : 'assignment__',
+      const folderPath = portal
+        ? `${GCS_ROOT_PREFIX}/assignments_by_portal/${portal}`
+        : `${GCS_ROOT_PREFIX}/assignments_all`;
+
+      const { files, nextPageToken } = await listCloudObjectsPaginated({
+        folderPath,
         pageSize,
         pageToken,
       });
@@ -169,11 +174,11 @@ export async function loadWorkAssignmentsPage(options?: {
         const existing = map.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
-        if (await shouldDownloadDriveFile(file, Boolean(existing), forceRefresh)) {
-          const remote = await readDriveJsonFile<Partial<WorkAssignment>>(file.id);
+        if (await shouldDownloadCloudFile(file, Boolean(existing), forceRefresh)) {
+          const remote = await readCloudJsonFile<Partial<WorkAssignment>>(file.id);
           const norm = normalizeWorkAssignment(remote, expectedId);
           await saveLocalWorkAssignment(norm);
-          await rememberDriveFileModified(file);
+          await rememberCloudFileModified(file);
           if (matchesFilter(norm)) {
             map.set(norm.id, norm);
           }
@@ -189,8 +194,8 @@ export async function loadWorkAssignmentsPage(options?: {
         .sort((a, b) => b.assignedAtIso.localeCompare(a.assignedAtIso));
       return { items, nextPageToken };
     } catch (error) {
-      if (!isDriveAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not load work assignments from Google Drive:', error);
+      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+        console.warn('Could not load work assignments from Cloud Storage:', error);
       }
     }
   }
@@ -209,7 +214,7 @@ export async function loadAllWorkAssignments(options?: {
     scopeId: options?.scopeId,
     dateFilter: options?.dateFilter,
     forceRefresh: options?.forceRefresh,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
 }
@@ -224,7 +229,7 @@ export async function loadPortalWorkAssignments(
     scopeId,
     dateFilter: options?.dateFilter,
     forceRefresh: options?.forceRefresh,
-    pageSize: DEFAULT_DRIVE_PAGE_SIZE,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
 }
@@ -266,7 +271,7 @@ export async function createWorkAssignment(params: {
 
   const nowIso = new Date().toISOString();
   const id = `wa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const canSyncCloud = navigator.onLine && hasDriveAccess();
+  const canSyncCloud = navigator.onLine && hasCloudStorageAccess();
 
   const record: WorkAssignment = {
     id,
@@ -295,15 +300,15 @@ export async function createWorkAssignment(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertDriveJsonFile(
-        assignmentDriveFileName(record.targetPortal, record.id),
+      const file = await upsertCloudJsonFile(
+        assignmentCloudFileName(record.targetPortal, record.id),
         { ...record, syncStatus: 'synced' },
         {
           kind: 'work_assignment',
           targetPortal: record.targetPortal,
         }
       );
-      await rememberDriveFileModified(file);
+      await rememberCloudFileModified(file);
     } catch {
       const pending = { ...record, syncStatus: 'pending_sync' as const };
       await saveLocalWorkAssignment(pending);
@@ -320,13 +325,9 @@ export async function updateWorkAssignmentStatus(params: {
   actorName: string;
   completionNotes?: string;
 }): Promise<WorkAssignment> {
-  if (!auth.currentUser) {
-    throw new Error('Sign in with Google is required to update task status.');
-  }
-
   const nowIso = new Date().toISOString();
   const cleanNotes = params.completionNotes?.trim().slice(0, 600) || '';
-  const canSyncCloud = navigator.onLine && hasDriveAccess();
+  const canSyncCloud = navigator.onLine && hasCloudStorageAccess();
 
   const updated: WorkAssignment = {
     ...params.assignment,
@@ -347,15 +348,15 @@ export async function updateWorkAssignmentStatus(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertDriveJsonFile(
-        assignmentDriveFileName(updated.targetPortal, updated.id),
+      const file = await upsertCloudJsonFile(
+        assignmentCloudFileName(updated.targetPortal, updated.id),
         { ...updated, syncStatus: 'synced' },
         {
           kind: 'work_assignment',
           targetPortal: updated.targetPortal,
         }
       );
-      await rememberDriveFileModified(file);
+      await rememberCloudFileModified(file);
     } catch {
       const pending = { ...updated, syncStatus: 'pending_sync' as const };
       await saveLocalWorkAssignment(pending);
@@ -373,12 +374,12 @@ export async function deleteWorkAssignment(assignmentId: string): Promise<void> 
   await deleteLocalWorkAssignment(assignmentId);
   await invalidateCachePrefix('wa_');
 
-  if (navigator.onLine && hasDriveAccess()) {
+  if (navigator.onLine && hasCloudStorageAccess()) {
     if (target) {
-      await deleteDriveFileByName(assignmentDriveFileName(target.targetPortal, assignmentId));
+      await deleteCloudFileByName(assignmentCloudFileName(target.targetPortal, assignmentId));
     } else {
       for (const portal of ['outlet', 'factory', 'manager'] as const) {
-        await deleteDriveFileByName(assignmentDriveFileName(portal, assignmentId));
+        await deleteCloudFileByName(assignmentCloudFileName(portal, assignmentId));
       }
     }
   }

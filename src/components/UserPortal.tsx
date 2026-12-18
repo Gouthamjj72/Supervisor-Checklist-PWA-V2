@@ -38,7 +38,7 @@ import {
 } from '../services/auditService';
 import {
   signOutGoogle,
-  subscribeDriveToken,
+  subscribeCloudAuth,
 } from '../services/firebase';
 import { getDraft, saveDraft } from '../services/offlineDb';
 import {
@@ -138,7 +138,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   const [editReason, setEditReason] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<InspectionSessionRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [driveConnected, setDriveConnected] = useState(false);
+  const [cloudConnected, setCloudConnected] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     description: string;
@@ -152,7 +152,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
   const sessionId = `${inspectionDate}__${lockedOutlet.id}__${batchType}`;
 
   useEffect(() => {
-    return subscribeDriveToken(setDriveConnected);
+    return subscribeCloudAuth(setCloudConnected);
   }, []);
 
   // Subscribe configs, open issues, and supervisor's scoped outlet sessions (limit 50 + pagination)
@@ -176,7 +176,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       unsubCont();
       unsubIssues();
     };
-  }, [supervisor.uid, lockedOutlet.id, driveConnected]);
+  }, [supervisor.uid, lockedOutlet.id, cloudConnected]);
 
   const handleSyncReportDate = async () => {
     setLoadingReports(true);
@@ -227,12 +227,12 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     }
   };
 
-  // Drain offline sync queue automatically when online & Google Drive connected
+  // Drain offline sync queue automatically when online & Google Cloud Storage auth active
   useEffect(() => {
-    if (isOnline && driveConnected) {
+    if (isOnline && cloudConnected) {
       drainPendingSyncQueue().catch(console.error);
     }
-  }, [isOnline, driveConnected]);
+  }, [isOnline, cloudConnected]);
 
   // Check if current date + outlet + batch already exists
   const existingSessionForSlot = useMemo(
@@ -558,9 +558,9 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     const clean = name.trim();
     if (!clean) return;
     setConfirmAction({
-      title: 'Add Appliance & Save to Google Drive?',
-      description: `Add "${clean}" to the shared Home Appliances checklist configuration in Google Drive for all outlets.`,
-      confirmLabel: 'Add & Save to Drive',
+      title: 'Add Appliance & Save to Cloud Storage?',
+      description: `Add "${clean}" to the shared Home Appliances checklist configuration in Google Cloud Storage for all outlets.`,
+      confirmLabel: 'Add & Save to Cloud',
       tone: 'primary',
       run: async () => {
         const id = `app-custom-${slugifyId(clean)}-${Date.now()}`;
@@ -586,9 +586,9 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     if (applianceTemplates.length <= 1) return;
     const target = applianceTemplates.find((a) => a.id === id);
     setConfirmAction({
-      title: 'Remove Appliance from Google Drive Config?',
-      description: `Remove "${target?.name || id}" from the shared Home Appliances list in Google Drive.`,
-      confirmLabel: 'Remove & Update Drive',
+      title: 'Remove Appliance from Cloud Storage Config?',
+      description: `Remove "${target?.name || id}" from the shared Home Appliances list in Google Cloud Storage.`,
+      confirmLabel: 'Remove & Update Cloud',
       tone: 'danger',
       run: async () => {
         const nextList = applianceTemplates.filter((a) => a.id !== id);
@@ -607,9 +607,9 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     const clean = name.trim();
     if (!clean) return;
     setConfirmAction({
-      title: 'Add Container & Save to Google Drive?',
-      description: `Add "${clean}" to the shared Food Storage & Containers checklist configuration in Google Drive.`,
-      confirmLabel: 'Add & Save to Drive',
+      title: 'Add Container & Save to Cloud Storage?',
+      description: `Add "${clean}" to the shared Food Storage & Containers checklist configuration in Google Cloud Storage.`,
+      confirmLabel: 'Add & Save to Cloud',
       tone: 'primary',
       run: async () => {
         const id = `cont-custom-${slugifyId(clean)}-${Date.now()}`;
@@ -635,9 +635,9 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     if (containerTemplates.length <= 1) return;
     const target = containerTemplates.find((c) => c.id === id);
     setConfirmAction({
-      title: 'Remove Container from Google Drive Config?',
-      description: `Remove "${target?.name || id}" from the shared Food Storage & Containers list in Google Drive.`,
-      confirmLabel: 'Remove & Update Drive',
+      title: 'Remove Container from Cloud Storage Config?',
+      description: `Remove "${target?.name || id}" from the shared Food Storage & Containers list in Google Cloud Storage.`,
+      confirmLabel: 'Remove & Update Cloud',
       tone: 'danger',
       run: async () => {
         const nextList = containerTemplates.filter((c) => c.id !== id);
@@ -843,8 +843,8 @@ export const UserPortal: React.FC<UserPortalProps> = ({
         setSubmitBanner({
           type: res.synced ? 'success' : 'offline',
           text: res.synced
-            ? 'Edited report saved to Google Drive and Edit History updated in Management Tracker.'
-            : 'Edited report saved offline. Will auto-sync to Google Drive when connected.',
+            ? 'Edited report saved to Google Cloud Storage and Edit History updated in Management Tracker.'
+            : 'Edited report saved offline. Will auto-sync to Google Cloud Storage when connected.',
         });
       } catch (err) {
         setSubmitBanner({
@@ -903,8 +903,8 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       setSubmitBanner({
         type: res.synced ? 'success' : 'offline',
         text: res.synced
-          ? 'Inspection submitted, locked, and synced to Google Drive.'
-          : 'Saved offline in IndexedDB. Will auto-sync to Google Drive when connected.',
+          ? 'Inspection submitted, locked, and synced to Google Cloud Storage.'
+          : 'Saved offline in IndexedDB. Will auto-sync to Google Cloud Storage when connected.',
       });
     } catch (err) {
       setSubmitBanner({
@@ -934,12 +934,12 @@ export const UserPortal: React.FC<UserPortalProps> = ({
       batchType === 'morning' ? 'Morning Opening' : 'Evening Closing';
     setConfirmAction({
       title: isEditing
-        ? 'Overwrite Submitted Report in Google Drive?'
-        : 'Submit & Lock Inspection to Google Drive?',
+        ? 'Overwrite Submitted Report in Cloud Storage?'
+        : 'Submit & Lock Inspection to Cloud Storage?',
       description: isEditing
-        ? `Save edited ${lockedOutlet.name} (${batchLabel} · ${inspectionDate}) report to Google Drive and record reason "${editReason.trim()}" in Edit History.`
-        : `Lock ${lockedOutlet.name} (${batchLabel} · ${inspectionDate}) and save the inspection report, photos, and live selfie to Google Drive.`,
-      confirmLabel: isEditing ? 'Update Report in Drive' : 'Lock & Save to Drive',
+        ? `Save edited ${lockedOutlet.name} (${batchLabel} · ${inspectionDate}) report to Google Cloud Storage and record reason "${editReason.trim()}" in Edit History.`
+        : `Lock ${lockedOutlet.name} (${batchLabel} · ${inspectionDate}) and save the inspection report, photos, and live selfie to Google Cloud Storage.`,
+      confirmLabel: isEditing ? 'Update Report in Cloud' : 'Lock & Save to Cloud',
       tone: 'primary',
       run: executeSubmitAndLock,
     });
@@ -1683,7 +1683,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
               </button>
             </div>
             <p className="text-sm text-slate-600">
-              This will permanently remove the submitted checklist report from your device, Google Drive, and Management Tracker.
+              This will permanently remove the submitted checklist report from your device, Google Cloud Storage, and Management Tracker.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -1737,7 +1737,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
         open={Boolean(confirmAction)}
         title={confirmAction?.title || ''}
         description={confirmAction?.description || ''}
-        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Drive'}
+        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Cloud'}
         tone={confirmAction?.tone || 'primary'}
         busy={submitting}
         onConfirm={async () => {

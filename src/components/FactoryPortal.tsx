@@ -10,7 +10,6 @@ import {
   Download,
   Factory,
   FileText,
-  HardDrive,
   KeyRound,
   LogOut,
   Minus,
@@ -37,9 +36,11 @@ import {
   verifyDepartmentCorrectiveAction,
 } from '../services/factoryService';
 import {
-  signInWithGoogleAndDrive,
+  ParsedGoogleAuthError,
+  parseGoogleAuthError,
+  signInWithGoogle,
   signOutGoogle,
-  subscribeDriveToken,
+  subscribeCloudAuth,
 } from '../services/firebase';
 import { getFactoryDraft, saveFactoryDraft } from '../services/offlineDb';
 import {
@@ -63,6 +64,7 @@ import { ConfirmActionModal } from './ConfirmActionModal';
 import { FactoryLiveSelfieCard } from './FactoryLiveSelfieCard';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { MultiPhotoEvidenceEditor } from './MultiPhotoEvidenceEditor';
+import { OAuthErrorNotice } from './OAuthErrorNotice';
 
 interface FactoryPortalProps {
   firebaseUser: User | null;
@@ -93,7 +95,9 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
   const [factorySession, setFactorySession] = useState<FactorySession | null>(null);
   const [managerNameInput, setManagerNameInput] = useState('');
   const [loginCodeInput, setLoginCodeInput] = useState('');
-  const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
+  const [parsedAuthError, setParsedAuthError] =
+    useState<ParsedGoogleAuthError | null>(null);
+  const [offlineStaffMode, setOfflineStaffMode] = useState(false);
 
   const [submissions, setSubmissions] = useState<
     Record<FactoryDepartmentId, FactoryDepartmentSubmission | undefined>
@@ -117,7 +121,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [toastMsg, setToastMsg] = useState('');
-  const [driveConnected, setDriveConnected] = useState(false);
+  const [cloudConnected, setCloudConnected] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     description: string;
@@ -127,34 +131,38 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    return subscribeDriveToken(setDriveConnected);
+    return subscribeCloudAuth(setCloudConnected);
   }, []);
 
   useEffect(() => {
-    if (!firebaseUser) {
-      setFactorySession(null);
-      setLoginCodeInput('');
+    if (firebaseUser) {
+      setOfflineStaffMode(false);
+      setParsedAuthError(null);
+      if (factorySession && factorySession.uid !== firebaseUser.uid) {
+        setFactorySession(null);
+        setLoginCodeInput('');
+      }
+      if (!managerNameInput.trim()) {
+        setManagerNameInput(
+          firebaseUser.displayName || firebaseUser.email?.split('@')[0] || ''
+        );
+      }
       return;
     }
-    if (factorySession && factorySession.uid !== firebaseUser.uid) {
+    if (!offlineStaffMode && factorySession) {
       setFactorySession(null);
       setLoginCodeInput('');
     }
-    if (!managerNameInput.trim()) {
-      setManagerNameInput(
-        firebaseUser.displayName || firebaseUser.email?.split('@')[0] || ''
-      );
-    }
-  }, [firebaseUser, factorySession, managerNameInput]);
+  }, [firebaseUser, offlineStaffMode, factorySession, managerNameInput]);
 
-  const actorUid = firebaseUser?.uid || '';
+  const actorUid = firebaseUser?.uid || factorySession?.uid || '';
   const actorName =
     adminActorName ||
     factorySession?.auditManagerName ||
     firebaseUser?.displayName ||
     firebaseUser?.email ||
     'Audit Manager';
-  const actorEmail = firebaseUser?.email || '';
+  const actorEmail = firebaseUser?.email || factorySession?.email || '';
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -162,7 +170,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
   };
 
   const refreshData = useCallback(async () => {
-    if (!firebaseUser || (!embeddedInAdmin && !factorySession)) return;
+    if (!embeddedInAdmin && !factorySession) return;
     setLoading(true);
     setErrorMsg('');
     try {
@@ -213,7 +221,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
 
   useEffect(() => {
     refreshData();
-  }, [refreshData, driveConnected]);
+  }, [refreshData, cloudConnected]);
 
   const metrics = useMemo(() => {
     let completedDepts = 0;
@@ -294,17 +302,11 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
   const handleGoogleSignIn = async () => {
     setAuthLoading(true);
     setErrorMsg('');
-    setUnauthorizedDomain(null);
+    setParsedAuthError(null);
     try {
-      await signInWithGoogleAndDrive();
+      await signInWithGoogle();
     } catch (err: unknown) {
-      const fbErr = err as { code?: string; message?: string };
-      if (fbErr?.code === 'auth/unauthorized-domain') {
-        setUnauthorizedDomain(window.location.hostname);
-        setErrorMsg('This preview domain needs to be authorized in Firebase Auth.');
-      } else {
-        setErrorMsg(fbErr?.message || 'Google sign-in cancelled.');
-      }
+      setParsedAuthError(parseGoogleAuthError(err));
     } finally {
       setAuthLoading(false);
     }
@@ -312,8 +314,8 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
 
   const handleUnlockFactory = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!firebaseUser) {
-      setErrorMsg('Please sign in with Google first.');
+    if (!firebaseUser && !offlineStaffMode) {
+      setErrorMsg('Please sign in with Google or continue with Offline Staff Code.');
       return;
     }
     if (!managerNameInput.trim()) {
@@ -326,8 +328,8 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     }
     setErrorMsg('');
     setFactorySession({
-      uid: firebaseUser.uid,
-      email: firebaseUser.email || '',
+      uid: firebaseUser?.uid || `local_factory_${Date.now()}`,
+      email: firebaseUser?.email || 'offline-staff@local',
       auditManagerName: managerNameInput.trim(),
       authenticatedAtIso: new Date().toISOString(),
     });
@@ -389,7 +391,11 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
       });
       setSubmissions((prev) => ({ ...prev, [deptId]: saved }));
       setDraftItemsByDept((prev) => ({ ...prev, [deptId]: saved.items }));
-      showToast(`${tpl.name} saved to Google Drive.`);
+      showToast(
+        saved.syncStatus === 'synced'
+          ? `${tpl.name} saved to Google Cloud Storage.`
+          : `${tpl.name} saved locally on device (pending cloud sync).`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not submit department checklist.'
@@ -411,12 +417,12 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     const isUpdate = Boolean(submissions[deptId]);
     setConfirmAction({
       title: isUpdate
-        ? `Update ${tpl.name} in Google Drive?`
-        : `Submit ${tpl.name} to Google Drive?`,
+        ? `Update ${tpl.name} in Cloud Storage?`
+        : `Submit ${tpl.name} to Cloud Storage?`,
       description: `This will ${
         isUpdate ? 'overwrite' : 'save'
-      } the ${tpl.name} inspection (${auditDate}) as JSON with attached photo evidence in Google Drive.`,
-      confirmLabel: isUpdate ? 'Update in Drive' : 'Submit to Drive',
+      } the ${tpl.name} inspection (${auditDate}) as JSON with attached photo evidence in Google Cloud Storage.`,
+      confirmLabel: isUpdate ? 'Update in Cloud' : 'Submit to Cloud',
       tone: 'amber',
       run: () => executeSubmitDepartment(deptId),
     });
@@ -427,6 +433,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     setSaving(true);
     setErrorMsg('');
     let count = 0;
+    let syncedCount = 0;
     try {
       for (const tpl of readyUnsubmittedDepts) {
         const items = draftItemsByDept[tpl.id] || [];
@@ -443,9 +450,14 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
         });
         setSubmissions((prev) => ({ ...prev, [tpl.id]: saved }));
         setDraftItemsByDept((prev) => ({ ...prev, [tpl.id]: saved.items }));
+        if (saved.syncStatus === 'synced') syncedCount++;
         count++;
       }
-      showToast(`Submitted ${count} department checklist(s) to Google Drive.`);
+      showToast(
+        syncedCount === count
+          ? `Submitted ${count} department checklist(s) to Google Cloud Storage.`
+          : `Saved ${count} department checklist(s) locally on device.`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not submit ready departments.'
@@ -458,11 +470,11 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
   const handleSubmitAllReady = () => {
     if (readyUnsubmittedDepts.length === 0) return;
     setConfirmAction({
-      title: `Submit ${readyUnsubmittedDepts.length} Ready Department(s) to Google Drive?`,
+      title: `Submit ${readyUnsubmittedDepts.length} Ready Department(s) to Cloud Storage?`,
       description: `Departments: ${readyUnsubmittedDepts
         .map((d) => d.name)
-        .join(', ')}. Each checklist (${auditDate}) will be saved to Google Drive.`,
-      confirmLabel: `Save ${readyUnsubmittedDepts.length} to Drive`,
+        .join(', ')}. Each checklist (${auditDate}) will be saved to Google Cloud Storage.`,
+      confirmLabel: `Save ${readyUnsubmittedDepts.length} to Cloud`,
       tone: 'amber',
       run: executeSubmitAllReady,
     });
@@ -528,10 +540,10 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     const targetItem = sub.items.find((i) => i.itemId === itemId);
     setConfirmAction({
       title: verified
-        ? 'Verify Corrective Action in Google Drive?'
-        : 'Reopen Corrective Action in Google Drive?',
-      description: `This updates "${targetItem?.title || 'Checkpoint'}" in ${sub.departmentName} (${auditDate}) on Google Drive.`,
-      confirmLabel: verified ? 'Verify & Save to Drive' : 'Reopen & Save to Drive',
+        ? 'Verify Corrective Action in Cloud Storage?'
+        : 'Reopen Corrective Action in Cloud Storage?',
+      description: `This updates "${targetItem?.title || 'Checkpoint'}" in ${sub.departmentName} (${auditDate}) in Google Cloud Storage.`,
+      confirmLabel: verified ? 'Verify & Save to Cloud' : 'Reopen & Save to Cloud',
       tone: verified ? 'emerald' : 'amber',
       run: () => executeToggleCorrectiveVerified(deptId, itemId, verified),
     });
@@ -554,7 +566,11 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
         existingFinalAudit: finalAudit,
       });
       setFinalAudit(record);
-      showToast(`Final Factory Audit submitted to Google Drive (${record.auditResult}).`);
+      showToast(
+        record.syncStatus === 'synced'
+          ? `Final Factory Audit submitted to Google Cloud Storage (${record.auditResult}).`
+          : `Final Factory Audit saved locally on device (${record.auditResult}).`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not submit Final Factory Audit.'
@@ -566,16 +582,16 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
 
   const handleSubmitFinalAudit = () => {
     setConfirmAction({
-      title: 'Submit Final Factory Audit to Google Drive?',
-      description: `Finalize ${auditDate} factory audit with decision "${finalResult}", live selfie, and manager verification. This saves the locked final audit record to Google Drive.`,
-      confirmLabel: 'Finalize & Save to Drive',
+      title: 'Submit Final Factory Audit to Cloud Storage?',
+      description: `Finalize ${auditDate} factory audit with decision "${finalResult}", live selfie, and manager verification. This saves the locked final audit record to Google Cloud Storage.`,
+      confirmLabel: 'Finalize & Save to Cloud',
       tone: finalResult === 'APPROVED' ? 'emerald' : 'amber',
       run: executeSubmitFinalAudit,
     });
   };
 
   // Audit Manager Login Gate when accessed standalone
-  if (!firebaseUser || (!embeddedInAdmin && !factorySession)) {
+  if (!embeddedInAdmin && !factorySession) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col justify-center px-4 py-10">
         <div className="mx-auto w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm space-y-6">
@@ -601,20 +617,13 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
             </p>
           </div>
 
-          {!firebaseUser ? (
+          {!firebaseUser && !offlineStaffMode ? (
             <div className="space-y-4">
+              {parsedAuthError && <OAuthErrorNotice error={parsedAuthError} />}
               {errorMsg && (
                 <p className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-medium text-red-700">
                   {errorMsg}
                 </p>
-              )}
-              {unauthorizedDomain && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 space-y-1">
-                  <p className="font-semibold">Add authorized domain in Firebase Auth:</p>
-                  <code className="block rounded bg-white px-2 py-1 font-mono text-[11px] break-all">
-                    {unauthorizedDomain}
-                  </code>
-                </div>
               )}
               <GoogleSignInButton
                 onClick={handleGoogleSignIn}
@@ -622,41 +631,58 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                 label={authLoading ? 'Signing in…' : 'Sign in with Google'}
                 className="w-full"
               />
+              <button
+                type="button"
+                onClick={() => {
+                  setOfflineStaffMode(true);
+                  setErrorMsg('');
+                }}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition-colors"
+              >
+                Continue Offline with Staff Code (Saves on Device)
+              </button>
             </div>
           ) : (
             <form onSubmit={handleUnlockFactory} className="space-y-4">
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
-                <div className="min-w-0">
-                  <span className="text-slate-500 block">Signed in account</span>
-                  <span className="font-semibold text-slate-900 truncate block">
-                    {firebaseUser.email || firebaseUser.displayName}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFactorySession(null);
-                    setLoginCodeInput('');
-                    void signOutGoogle();
-                  }}
-                  className="shrink-0 font-semibold text-amber-700 hover:underline"
-                >
-                  Switch
-                </button>
-              </div>
-
-              {!driveConnected && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
-                  <div className="flex items-center gap-2 font-semibold">
-                    <HardDrive className="h-4 w-4 shrink-0 text-amber-700" />
-                    <span>Connect Google Drive to sync factory records</span>
+              {firebaseUser ? (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <span className="text-slate-500 block">Signed in account</span>
+                    <span className="font-semibold text-slate-900 truncate block">
+                      {firebaseUser.email || firebaseUser.displayName}
+                    </span>
                   </div>
-                  <GoogleSignInButton
-                    onClick={handleGoogleSignIn}
-                    disabled={authLoading}
-                    label={authLoading ? 'Connecting…' : 'Connect Google Drive'}
-                    className="w-full !min-h-[40px] !text-xs"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFactorySession(null);
+                      setLoginCodeInput('');
+                      setOfflineStaffMode(false);
+                      void signOutGoogle();
+                    }}
+                    className="shrink-0 font-semibold text-amber-700 hover:underline"
+                  >
+                    Switch
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                  <div className="min-w-0">
+                    <span className="font-semibold block">Offline Staff Mode</span>
+                    <span className="text-[11px] text-amber-800 block">
+                      Saves locally on this device; syncs when signed in with Google.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOfflineStaffMode(false);
+                      setErrorMsg('');
+                    }}
+                    className="shrink-0 font-semibold text-amber-800 hover:underline"
+                  >
+                    Use Google
+                  </button>
                 </div>
               )}
 
@@ -779,7 +805,11 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                 onClick={() => {
                   setFactorySession(null);
                   setLoginCodeInput('');
-                  void signOutGoogle();
+                  setOfflineStaffMode(false);
+                  setParsedAuthError(null);
+                  if (firebaseUser) {
+                    void signOutGoogle();
+                  }
                 }}
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50"
               >
@@ -1587,7 +1617,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
         open={Boolean(confirmAction)}
         title={confirmAction?.title || ''}
         description={confirmAction?.description || ''}
-        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Drive'}
+        confirmLabel={confirmAction?.confirmLabel || 'Confirm & Save to Cloud'}
         tone={confirmAction?.tone || 'amber'}
         busy={saving}
         onConfirm={async () => {
