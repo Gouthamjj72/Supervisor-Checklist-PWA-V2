@@ -10,6 +10,8 @@ import {
   UserPlus,
   Wrench,
 } from 'lucide-react';
+import { useAutoSync } from '../hooks/useAutoSync';
+import { subscribeCloudAuth } from '../services/firebase';
 import {
   loadAllManagerResolutionsForAdminPage,
   loadAllOpenIssuesForAdminPage,
@@ -30,6 +32,7 @@ import { formatTimestamp } from '../utils/imageCompress';
 interface AdminManagerTrackerViewProps {
   outlets: Outlet[];
   assignments: WorkAssignment[];
+  isActive?: boolean;
   onAssignWork: (prefill: WorkAssignmentDraftPrefill) => void;
 }
 
@@ -49,8 +52,10 @@ interface FlatOpenIssueRow {
 export const AdminManagerTrackerView: React.FC<AdminManagerTrackerViewProps> = ({
   outlets,
   assignments,
+  isActive = true,
   onAssignWork,
 }) => {
+  const [cloudConnected, setCloudConnected] = useState(false);
   const [subTab, setSubTab] = useState<TrackerSubTab>('open_issues');
   const [outletFilter, setOutletFilter] = useState<string>('all');
   const [dateFilter, setDateFilter] = useState<string>('');
@@ -67,6 +72,10 @@ export const AdminManagerTrackerView: React.FC<AdminManagerTrackerViewProps> = (
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState<TrackerSubTab | null>(null);
 
+  useEffect(() => {
+    return subscribeCloudAuth(setCloudConnected);
+  }, []);
+
   const outletNameMap = useMemo(() => {
     const m = new Map<string, string>();
     outlets.forEach((o) => m.set(o.id, o.name));
@@ -74,8 +83,8 @@ export const AdminManagerTrackerView: React.FC<AdminManagerTrackerViewProps> = (
   }, [outlets]);
 
   const refreshData = useCallback(
-    async (forceRefresh = false) => {
-      setLoading(true);
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setLoading(true);
       try {
         const [issuesPage, cmpsPage, resPage] = await Promise.all([
           loadAllOpenIssuesForAdminPage({
@@ -103,15 +112,24 @@ export const AdminManagerTrackerView: React.FC<AdminManagerTrackerViewProps> = (
         setResolutions(resPage.items);
         setResolutionsNextToken(resPage.nextPageToken);
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [outletFilter, dateFilter]
   );
 
   useEffect(() => {
-    refreshData(false);
-  }, [refreshData]);
+    if (isActive) {
+      refreshData(false, false);
+    }
+  }, [refreshData, isActive, cloudConnected]);
+
+  useAutoSync({
+    enabled: isActive && cloudConnected,
+    topics: ['manager', 'open_issues', 'sessions'],
+    intervalMs: 15000,
+    onSync: () => refreshData(true, true),
+  });
 
   const handleLoadMoreOpenIssues = async () => {
     if (!openIssuesNextToken || loadingMore) return;

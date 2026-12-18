@@ -8,15 +8,20 @@ import { ManagerPortal } from './components/ManagerPortal';
 import { RoleSelectionScreen } from './components/RoleSelectionScreen';
 import { UserAuthAndGate } from './components/UserAuthAndGate';
 import { UserPortal } from './components/UserPortal';
+import { useAutoSync } from './hooks/useAutoSync';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { drainPendingAssignmentSync } from './services/assignmentService';
 import {
   drainPendingSyncQueue,
+  fetchLatestOutlets,
   subscribeOutlets,
 } from './services/auditService';
+import { drainPendingFactorySync } from './services/factoryService';
 import {
   auth,
   subscribeCloudAuth,
 } from './services/firebase';
+import { drainPendingManagerSync } from './services/managerService';
 import {
   getAppState,
   removeAppState,
@@ -98,12 +103,34 @@ export default function App() {
     return () => unsub();
   }, [cloudConnected]);
 
-  // Auto-drain offline sync queue whenever online & Google Cloud Storage auth is active
+  // Auto-drain offline sync queues whenever online & Google Cloud Storage auth is active
   useEffect(() => {
     if (isOnline && cloudConnected && firebaseUser) {
-      drainPendingSyncQueue().catch(console.error);
+      Promise.all([
+        drainPendingSyncQueue(),
+        drainPendingFactorySync(),
+        drainPendingManagerSync(),
+        drainPendingAssignmentSync(),
+      ]).catch(console.error);
     }
   }, [isOnline, cloudConnected, firebaseUser]);
+
+  // Keep shared outlets list and pending queues synced across tabs/focus
+  useAutoSync({
+    enabled: isOnline && cloudConnected && Boolean(firebaseUser),
+    topics: ['outlets'],
+    intervalMs: 45000,
+    onSync: async () => {
+      const [latestOutlets] = await Promise.all([
+        fetchLatestOutlets(true),
+        drainPendingSyncQueue(),
+        drainPendingFactorySync(),
+        drainPendingManagerSync(),
+        drainPendingAssignmentSync(),
+      ]);
+      setOutlets(latestOutlets);
+    },
+  });
 
   const handleSelectOutletContinue = async (outlet: Outlet) => {
     if (supervisor) {

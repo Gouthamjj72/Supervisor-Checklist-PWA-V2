@@ -390,6 +390,13 @@ export async function getLocalFactorySubmissionsByDate(
   return db.getAllFromIndex('factory_submissions', 'by-date', auditDate);
 }
 
+export async function getAllLocalFactorySubmissions(): Promise<
+  FactoryDepartmentSubmission[]
+> {
+  const db = await getDb();
+  return db.getAll('factory_submissions');
+}
+
 export async function saveLocalFactoryAudit(
   audit: FactoryFinalAuditRecord
 ): Promise<void> {

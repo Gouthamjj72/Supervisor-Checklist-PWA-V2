@@ -19,6 +19,7 @@ import {
   computeEditChangesSummary,
   computeSessionSummary,
 } from '../utils/sessionDiff';
+import { notifyCloudSync } from '../utils/syncEvents';
 import {
   CloudFileMeta,
   DEFAULT_CLOUD_PAGE_SIZE,
@@ -61,9 +62,9 @@ import {
   setAppState,
 } from './offlineDb';
 
-const CONFIG_CACHE_TTL_MS = 60 * 60 * 1000;
-const OPERATIONAL_CACHE_TTL_MS = 3 * 60 * 1000;
-const ADMIN_PAST_DATE_TTL_MS = 10 * 60 * 1000;
+const CONFIG_CACHE_TTL_MS = 60 * 1000;
+const OPERATIONAL_CACHE_TTL_MS = 5 * 1000;
+const ADMIN_PAST_DATE_TTL_MS = 30 * 1000;
 
 export function sessionCloudFileName(sessionId: string): string {
   return `session__${sessionId}.json`;
@@ -161,6 +162,35 @@ function mergeOutlets(remoteOutlets: Outlet[]): Outlet[] {
   return Array.from(map.values()).sort((a, b) => a.number - b.number);
 }
 
+export async function fetchLatestOutlets(forceRefresh = false): Promise<Outlet[]> {
+  const cached = await getCachedOutlets();
+  const fallback = mergeOutlets(cached);
+
+  if (!navigator.onLine || !hasCloudStorageAccess()) {
+    return fallback;
+  }
+  if (
+    !forceRefresh &&
+    cached.length > 0 &&
+    (await isCacheFresh('outlets_fetched_at', CONFIG_CACHE_TTL_MS))
+  ) {
+    return fallback;
+  }
+
+  try {
+    const remote = await readCloudJsonByName<{ outlets?: Outlet[] }>('outlets.json');
+    const merged = mergeOutlets(remote?.data?.outlets || []);
+    await saveCachedOutlets(merged);
+    await markCacheFresh('outlets_fetched_at');
+    return merged;
+  } catch (error) {
+    if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+      console.warn('Could not refresh outlets from Cloud Storage; using cached outlets:', error);
+    }
+    return fallback;
+  }
+}
+
 export function subscribeOutlets(onUpdate: (outlets: Outlet[]) => void): () => void {
   let active = true;
 
@@ -168,25 +198,9 @@ export function subscribeOutlets(onUpdate: (outlets: Outlet[]) => void): () => v
     if (!active) return;
     onUpdate(mergeOutlets(cached));
 
-    if (!navigator.onLine || !hasCloudStorageAccess()) return;
-    if (
-      cached.length > 0 &&
-      (await isCacheFresh('outlets_fetched_at', CONFIG_CACHE_TTL_MS))
-    ) {
-      return;
-    }
-
-    try {
-      const remote = await readCloudJsonByName<{ outlets?: Outlet[] }>('outlets.json');
-      if (!active) return;
-      const merged = mergeOutlets(remote?.data?.outlets || []);
-      await saveCachedOutlets(merged);
-      await markCacheFresh('outlets_fetched_at');
-      onUpdate(merged);
-    } catch (error) {
-      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not refresh outlets from Cloud Storage; using cached outlets:', error);
-      }
+    const latest = await fetchLatestOutlets(false);
+    if (active) {
+      onUpdate(latest);
     }
   });
 
@@ -229,6 +243,7 @@ export async function addCustomOutlet(
       updatedAtIso: new Date().toISOString(),
       outlets: merged,
     });
+    notifyCloudSync('outlets');
   }
 
   return outlet;
@@ -301,6 +316,52 @@ export async function saveChecklistConfig(
     updatedBy: updatedBy || 'Supervisor',
     updatedAtIso: new Date().toISOString(),
   });
+  notifyCloudSync('config');
+}
+
+export async function fetchLatestOpenIssues(
+  outletId: string,
+  forceRefresh = false
+): Promise<OutletOpenIssues | null> {
+  const cached = await getCachedOpenIssues(outletId);
+  if (!navigator.onLine || !hasCloudStorageAccess()) {
+    return cached || null;
+  }
+  const cacheKey = `open_issues_${outletId}_at`;
+  if (!forceRefresh && (await isCacheFresh(cacheKey, OPERATIONAL_CACHE_TTL_MS))) {
+    return cached || null;
+  }
+
+  try {
+    const remote = await readCloudJsonByName<OutletOpenIssues>(
+      openIssuesCloudFileName(outletId)
+    );
+    await markCacheFresh(cacheKey);
+    if (!remote) {
+      return cached || null;
+    }
+    const data = remote.data;
+    const parsed: OutletOpenIssues = {
+      outletId,
+      updatedAtIso: String(data.updatedAtIso || new Date().toISOString()),
+      openChecklistItems: Array.isArray(data.openChecklistItems)
+        ? data.openChecklistItems
+        : [],
+      openAppliances: Array.isArray(data.openAppliances)
+        ? data.openAppliances
+        : [],
+      openContainers: Array.isArray(data.openContainers)
+        ? data.openContainers
+        : [],
+    };
+    await saveCachedOpenIssues(parsed);
+    return parsed;
+  } catch (error) {
+    if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
+      console.warn('Could not fetch outlet open issues from Cloud Storage:', error);
+    }
+    return cached || null;
+  }
 }
 
 export function subscribeOpenIssues(
@@ -313,42 +374,9 @@ export function subscribeOpenIssues(
     if (!active) return;
     if (cached) onUpdate(cached);
 
-    if (!navigator.onLine || !hasCloudStorageAccess()) return;
-    const cacheKey = `open_issues_${outletId}_at`;
-    if (await isCacheFresh(cacheKey, OPERATIONAL_CACHE_TTL_MS)) {
-      return;
-    }
-
-    try {
-      const remote = await readCloudJsonByName<OutletOpenIssues>(
-        openIssuesCloudFileName(outletId)
-      );
-      if (!active) return;
-      await markCacheFresh(cacheKey);
-      if (!remote) {
-        if (!cached) onUpdate(null);
-        return;
-      }
-      const data = remote.data;
-      const parsed: OutletOpenIssues = {
-        outletId,
-        updatedAtIso: String(data.updatedAtIso || new Date().toISOString()),
-        openChecklistItems: Array.isArray(data.openChecklistItems)
-          ? data.openChecklistItems
-          : [],
-        openAppliances: Array.isArray(data.openAppliances)
-          ? data.openAppliances
-          : [],
-        openContainers: Array.isArray(data.openContainers)
-          ? data.openContainers
-          : [],
-      };
-      await saveCachedOpenIssues(parsed);
-      onUpdate(parsed);
-    } catch (error) {
-      if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
-        console.warn('Could not fetch outlet open issues from Cloud Storage:', error);
-      }
+    const latest = await fetchLatestOpenIssues(outletId, false);
+    if (active) {
+      onUpdate(latest);
     }
   });
 
@@ -437,6 +465,7 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
         kind: 'open_issues',
         outletId: session.outletId,
       });
+      notifyCloudSync('open_issues');
     } catch (error) {
       if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
         console.warn('Could not sync outlet open issues to Cloud Storage:', error);
@@ -511,6 +540,7 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
         kind: 'open_issues',
         outletId,
       });
+      notifyCloudSync('open_issues');
     } catch (error) {
       if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
         console.warn('Could not update recomputed open issues on Cloud Storage:', error);
@@ -652,7 +682,7 @@ async function writeSessionToCloud(session: InspectionSessionRecord): Promise<vo
 
 export async function submitInspectionSession(
   session: InspectionSessionRecord
-): Promise<{ synced: boolean }> {
+): Promise<{ synced: boolean; errorMessage?: string }> {
   if (!session.selfiePhoto || !session.selfiePhoto.startsWith('data:image/')) {
     throw new Error('Supervisor selfie image is mandatory before submitting the report.');
   }
@@ -670,6 +700,7 @@ export async function submitInspectionSession(
   await deleteDraft(session.id);
   await invalidateCachePrefix(`admin_date_${lockedRecord.inspectionDate}_`);
   await invalidateCachePrefix(`sup_sessions_${lockedRecord.supervisorUid}_${lockedRecord.outletId}_`);
+  await invalidateCachePrefix(`mgr_sessions_${lockedRecord.outletId}_`);
   await invalidateCacheKey(`session_check_${lockedRecord.id}_at`);
 
   if (canSyncCloud) {
@@ -678,11 +709,16 @@ export async function submitInspectionSession(
       await syncOutletOpenIssues(lockedRecord);
       await saveLocalSession({ ...lockedRecord, syncStatus: 'synced' });
       await removeQueuedSyncItem(lockedRecord.id);
+      notifyCloudSync(['sessions', 'open_issues', 'manager']);
       return { synced: true };
-    } catch {
+    } catch (err) {
+      console.warn('Failed to upload inspection session to Cloud Storage; queued offline:', err);
       await queueSessionForSync({ ...lockedRecord, syncStatus: 'pending_sync' });
       await saveLocalSession({ ...lockedRecord, syncStatus: 'pending_sync' });
-      return { synced: false };
+      return {
+        synced: false,
+        errorMessage: err instanceof Error ? err.message : 'Cloud Storage upload failed.',
+      };
     }
   } else {
     await queueSessionForSync({ ...lockedRecord, syncStatus: 'pending_sync' });
@@ -703,7 +739,7 @@ export async function editSubmittedSession(params: {
   editedByEmail: string;
   editedByRole: 'supervisor' | 'admin';
   reason: string;
-}): Promise<{ session: InspectionSessionRecord; synced: boolean }> {
+}): Promise<{ session: InspectionSessionRecord; synced: boolean; errorMessage?: string }> {
   const {
     previousSession,
     nextChecklistItems,
@@ -767,6 +803,7 @@ export async function editSubmittedSession(params: {
   await deleteDraft(updatedSession.id);
   await invalidateCachePrefix(`admin_date_${updatedSession.inspectionDate}_`);
   await invalidateCachePrefix(`sup_sessions_${updatedSession.supervisorUid}_${updatedSession.outletId}_`);
+  await invalidateCachePrefix(`mgr_sessions_${updatedSession.outletId}_`);
   await invalidateCacheKey(`session_check_${updatedSession.id}_at`);
 
   if (canSyncCloud) {
@@ -775,13 +812,16 @@ export async function editSubmittedSession(params: {
       await recomputeOutletOpenIssues(updatedSession.outletId);
       await saveLocalSession({ ...updatedSession, syncStatus: 'synced' });
       await removeQueuedSyncItem(updatedSession.id);
+      notifyCloudSync(['sessions', 'open_issues', 'manager']);
       return { session: { ...updatedSession, syncStatus: 'synced' }, synced: true };
-    } catch {
+    } catch (err) {
+      console.warn('Failed to upload edited session to Cloud Storage; queued offline:', err);
       await queueSessionForSync({ ...updatedSession, syncStatus: 'pending_sync' });
       await saveLocalSession({ ...updatedSession, syncStatus: 'pending_sync' });
       return {
         session: { ...updatedSession, syncStatus: 'pending_sync' },
         synced: false,
+        errorMessage: err instanceof Error ? err.message : 'Cloud Storage upload failed.',
       };
     }
   } else {
@@ -799,11 +839,13 @@ export async function deleteSubmittedSession(
   await removeQueuedSyncItem(session.id);
   await invalidateCachePrefix(`admin_date_${session.inspectionDate}_`);
   await invalidateCachePrefix(`sup_sessions_${session.supervisorUid}_${session.outletId}_`);
+  await invalidateCachePrefix(`mgr_sessions_${session.outletId}_`);
   await invalidateCacheKey(`session_check_${session.id}_at`);
 
   if (navigator.onLine && hasCloudStorageAccess()) {
     await deleteCloudFileByName(sessionCloudFileName(session.id));
     await recomputeOutletOpenIssues(session.outletId);
+    notifyCloudSync(['sessions', 'open_issues', 'manager']);
   }
 }
 
@@ -820,11 +862,16 @@ export async function drainPendingSyncQueue(): Promise<number> {
       await saveLocalSession({ ...item.session, syncStatus: 'synced' });
       await removeQueuedSyncItem(item.id);
       await invalidateCachePrefix(`admin_date_${item.session.inspectionDate}_`);
+      await invalidateCachePrefix(`sup_sessions_${item.session.supervisorUid}_${item.session.outletId}_`);
+      await invalidateCachePrefix(`mgr_sessions_${item.session.outletId}_`);
       syncedCount++;
     } catch (err) {
       if (isCloudStorageAuthError(err)) break;
       console.error('Failed to drain sync item to Cloud Storage:', item.id, err);
     }
+  }
+  if (syncedCount > 0) {
+    notifyCloudSync(['sessions', 'open_issues', 'manager']);
   }
   return syncedCount;
 }
@@ -882,7 +929,8 @@ export async function loadSupervisorOutletSessionsPage(params: {
     if (cleanDate) {
       for (const batch of ['morning', 'evening'] as const) {
         const expectedId = `${cleanDate}__${outletId}__${batch}`;
-        if (merged.get(expectedId)?.syncStatus === 'pending_sync') continue;
+        const existing = merged.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
         const remote = await readCloudJsonByName<Partial<InspectionSessionRecord>>(
           sessionCloudFileName(expectedId)
         );
@@ -891,6 +939,9 @@ export async function loadSupervisorOutletSessionsPage(params: {
           await saveLocalSession(norm);
           await rememberCloudFileModified(remote.file);
           merged.set(norm.id, norm);
+        } else if (existing?.syncStatus === 'synced') {
+          await deleteLocalSession(expectedId);
+          merged.delete(expectedId);
         }
       }
     } else {
@@ -901,8 +952,10 @@ export async function loadSupervisorOutletSessionsPage(params: {
       });
       nextPageToken = listed.nextPageToken;
 
+      const remoteIds = new Set<string>();
       for (const file of listed.files) {
         const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
+        remoteIds.add(expectedId);
         const existing = merged.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
@@ -912,6 +965,15 @@ export async function loadSupervisorOutletSessionsPage(params: {
           await saveLocalSession(norm);
           await rememberCloudFileModified(file);
           merged.set(norm.id, norm);
+        }
+      }
+
+      if (!pageToken && !nextPageToken) {
+        for (const [localId, localRec] of Array.from(merged.entries())) {
+          if (localRec.syncStatus === 'synced' && !remoteIds.has(localId)) {
+            await deleteLocalSession(localId);
+            merged.delete(localId);
+          }
         }
       }
     }
@@ -1022,7 +1084,8 @@ export async function loadAdminSessionsPage(params: {
     if (cleanOutlet) {
       for (const batch of ['morning', 'evening'] as const) {
         const expectedId = `${inspectionDate}__${cleanOutlet}__${batch}`;
-        if (merged.get(expectedId)?.syncStatus === 'pending_sync') continue;
+        const existing = merged.get(expectedId);
+        if (existing?.syncStatus === 'pending_sync') continue;
         const remote = await readCloudJsonByName<Partial<InspectionSessionRecord>>(
           sessionCloudFileName(expectedId)
         );
@@ -1031,6 +1094,9 @@ export async function loadAdminSessionsPage(params: {
           await saveLocalSession(norm);
           await rememberCloudFileModified(remote.file);
           merged.set(norm.id, norm);
+        } else if (existing?.syncStatus === 'synced') {
+          await deleteLocalSession(expectedId);
+          merged.delete(expectedId);
         }
       }
     } else {
@@ -1041,8 +1107,10 @@ export async function loadAdminSessionsPage(params: {
       });
       nextPageToken = listed.nextPageToken;
 
+      const remoteIds = new Set<string>();
       for (const file of listed.files) {
         const expectedId = file.name.replace(/^session__/, '').replace(/\.json$/, '');
+        remoteIds.add(expectedId);
         const existing = merged.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
@@ -1052,6 +1120,16 @@ export async function loadAdminSessionsPage(params: {
           await saveLocalSession(norm);
           await rememberCloudFileModified(file);
           merged.set(norm.id, norm);
+        }
+      }
+
+      // If complete folder fit in page 1, reconcile any remote deletions
+      if (!pageToken && !nextPageToken) {
+        for (const [localId, localRec] of Array.from(merged.entries())) {
+          if (localRec.syncStatus === 'synced' && !remoteIds.has(localId)) {
+            await deleteLocalSession(localId);
+            merged.delete(localId);
+          }
         }
       }
     }
@@ -1124,7 +1202,7 @@ export async function reopenLockedSession(
   managerName: string,
   reason: string,
   pin: string
-): Promise<void> {
+): Promise<InspectionSessionRecord> {
   if (pin !== MANAGEMENT_PIN) {
     throw new Error('Invalid Management PIN. Authorization denied.');
   }
@@ -1151,6 +1229,7 @@ export async function reopenLockedSession(
 
   await invalidateCachePrefix(`admin_date_${session.inspectionDate}_`);
   await invalidateCachePrefix(`sup_sessions_${session.supervisorUid}_${session.outletId}_`);
+  await invalidateCachePrefix(`mgr_sessions_${session.outletId}_`);
   await invalidateCacheKey(`session_check_${session.id}_at`);
   await saveLocalSession(updated);
 
@@ -1163,11 +1242,18 @@ export async function reopenLockedSession(
         supervisorUid: updated.supervisorUid,
       });
       await rememberCloudFileModified(file);
+      notifyCloudSync(['sessions', 'manager']);
+      return updated;
     } catch {
-      await saveLocalSession({ ...updated, syncStatus: 'pending_sync' });
-      await queueSessionForSync({ ...updated, syncStatus: 'pending_sync' });
+      const pending = { ...updated, syncStatus: 'pending_sync' as const };
+      await saveLocalSession(pending);
+      await queueSessionForSync(pending);
+      return pending;
     }
   } else {
-    await queueSessionForSync({ ...updated, syncStatus: 'pending_sync' });
+    const pending = { ...updated, syncStatus: 'pending_sync' as const };
+    await saveLocalSession(pending);
+    await queueSessionForSync(pending);
+    return pending;
   }
 }

@@ -9,6 +9,7 @@ import {
   FactoryUserRole,
   PhotoEvidence,
 } from '../types/audit';
+import { notifyCloudSync } from '../utils/syncEvents';
 import {
   CloudFileMeta,
   DEFAULT_CLOUD_PAGE_SIZE,
@@ -28,6 +29,7 @@ import {
 import {
   deleteFactoryDraft,
   getAllLocalFactoryAudits,
+  getAllLocalFactorySubmissions,
   getAppState,
   getLocalFactoryAudit,
   getLocalFactorySubmissionsByDate,
@@ -40,8 +42,8 @@ import {
   setAppState,
 } from './offlineDb';
 
-const FACTORY_DAY_TTL_MS = 3 * 60 * 1000;
-const FACTORY_HISTORY_TTL_MS = 5 * 60 * 1000;
+const FACTORY_DAY_TTL_MS = 5 * 1000;
+const FACTORY_HISTORY_TTL_MS = 15 * 1000;
 
 export function factorySubCloudFileName(id: string): string {
   return `factory_sub__${id}.json`;
@@ -499,6 +501,7 @@ export async function submitFactoryDepartment(params: {
       );
       await rememberCloudFileModified(file);
       await saveLocalFactorySubmission({ ...nextSubmission, syncStatus: 'synced' });
+      notifyCloudSync('factory');
     } catch {
       const pending = { ...nextSubmission, syncStatus: 'pending_sync' as const };
       await saveLocalFactorySubmission(pending);
@@ -572,6 +575,7 @@ export async function verifyDepartmentCorrectiveAction(params: {
         }
       );
       await rememberCloudFileModified(file);
+      notifyCloudSync('factory');
     } catch {
       const pending = { ...updated, syncStatus: 'pending_sync' as const };
       await saveLocalFactorySubmission(pending);
@@ -744,6 +748,7 @@ export async function submitFactoryFinalAudit(params: {
       );
       await rememberCloudFileModified(file);
       await saveLocalFactoryAudit({ ...record, syncStatus: 'synced' });
+      notifyCloudSync('factory');
     } catch {
       const pending = { ...record, syncStatus: 'pending_sync' as const };
       await saveLocalFactoryAudit(pending);
@@ -752,4 +757,60 @@ export async function submitFactoryFinalAudit(params: {
   }
 
   return record;
+}
+
+export async function drainPendingFactorySync(): Promise<number> {
+  if (!navigator.onLine || !hasCloudStorageAccess()) return 0;
+  let synced = 0;
+
+  try {
+    const subs = await getAllLocalFactorySubmissions();
+    for (const sub of subs) {
+      if (sub.syncStatus !== 'pending_sync') continue;
+      try {
+        const clean: FactoryDepartmentSubmission = { ...sub, syncStatus: 'synced' };
+        const file = await upsertCloudJsonFile(factorySubCloudFileName(sub.id), clean, {
+          kind: 'factory_department_submission',
+          auditDate: sub.auditDate,
+          departmentId: sub.departmentId,
+        });
+        await rememberCloudFileModified(file);
+        await saveLocalFactorySubmission(clean);
+        await invalidateCacheKey(`factory_day_${sub.auditDate}_at`);
+        synced++;
+      } catch (err) {
+        if (isCloudStorageAuthError(err)) return synced;
+      }
+    }
+
+    const audits = await getAllLocalFactoryAudits();
+    for (const audit of audits) {
+      if (audit.syncStatus !== 'pending_sync') continue;
+      try {
+        const clean: FactoryFinalAuditRecord = { ...audit, syncStatus: 'synced' };
+        const file = await upsertCloudJsonFile(
+          factoryAuditCloudFileName(audit.auditDate),
+          clean,
+          {
+            kind: 'factory_final_audit',
+            auditDate: audit.auditDate,
+          }
+        );
+        await rememberCloudFileModified(file);
+        await saveLocalFactoryAudit(clean);
+        await invalidateCacheKey(`factory_day_${audit.auditDate}_at`);
+        await invalidateCachePrefix('factory_history_');
+        synced++;
+      } catch (err) {
+        if (isCloudStorageAuthError(err)) return synced;
+      }
+    }
+  } catch {
+    // Ignore IDB read failure
+  }
+
+  if (synced > 0) {
+    notifyCloudSync('factory');
+  }
+  return synced;
 }

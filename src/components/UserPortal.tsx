@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -24,12 +24,14 @@ import {
   EVENING_CHECKLIST_ITEMS,
   MORNING_CHECKLIST_ITEMS,
 } from '../data/checklists';
+import { useAutoSync } from '../hooks/useAutoSync';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import {
   checkExistingSessionStatus,
   deleteSubmittedSession,
   drainPendingSyncQueue,
   editSubmittedSession,
+  fetchLatestOpenIssues,
   loadSupervisorOutletSessionsPage,
   saveChecklistConfig,
   submitInspectionSession,
@@ -155,6 +157,27 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     return subscribeCloudAuth(setCloudConnected);
   }, []);
 
+  const syncUserSessionsAndIssues = useCallback(
+    async (forceRefresh = false) => {
+      if (navigator.onLine && cloudConnected) {
+        await drainPendingSyncQueue().catch(() => 0);
+      }
+      const [res, latestIssues] = await Promise.all([
+        loadSupervisorOutletSessionsPage({
+          supervisorUid: supervisor.uid,
+          outletId: lockedOutlet.id,
+          pageSize: 50,
+          forceRefresh,
+        }),
+        fetchLatestOpenIssues(lockedOutlet.id, forceRefresh),
+      ]);
+      setMySessions(res.items);
+      setSessionsNextToken(res.nextPageToken);
+      setOpenIssues(latestIssues);
+    },
+    [supervisor.uid, lockedOutlet.id, cloudConnected]
+  );
+
   // Subscribe configs, open issues, and supervisor's scoped outlet sessions (limit 50 + pagination)
   useEffect(() => {
     let active = true;
@@ -178,9 +201,20 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     };
   }, [supervisor.uid, lockedOutlet.id, cloudConnected]);
 
+  // Keep User Portal live-synced with Management Portal (reopens, edits, manager resolutions, open issues)
+  useAutoSync({
+    enabled: isOnline && cloudConnected,
+    topics: ['sessions', 'open_issues', 'manager', 'config'],
+    intervalMs: 15000,
+    onSync: () => syncUserSessionsAndIssues(true),
+  });
+
   const handleSyncReportDate = async () => {
     setLoadingReports(true);
     try {
+      if (navigator.onLine && cloudConnected) {
+        await drainPendingSyncQueue().catch(() => 0);
+      }
       const res = await loadSupervisorOutletSessionsPage({
         supervisorUid: supervisor.uid,
         outletId: lockedOutlet.id,
@@ -898,14 +932,33 @@ export const UserPortal: React.FC<UserPortalProps> = ({
 
     try {
       const res = await submitInspectionSession(record);
+      const savedRecord: InspectionSessionRecord = {
+        ...record,
+        syncStatus: res.synced ? 'synced' : 'pending_sync',
+      };
+      setMySessions((prev) => {
+        const filtered = prev.filter((s) => s.id !== savedRecord.id);
+        return [savedRecord, ...filtered].sort(
+          (a, b) =>
+            b.inspectionDate.localeCompare(a.inspectionDate) ||
+            b.batchType.localeCompare(a.batchType)
+        );
+      });
       setDuplicateStatus('locked');
       setReportDate(inspectionDate);
       setSubmitBanner({
         type: res.synced ? 'success' : 'offline',
         text: res.synced
           ? 'Inspection submitted, locked, and synced to Google Cloud Storage.'
+          : res.errorMessage
+          ? `Saved offline in IndexedDB (Cloud Storage upload error: ${res.errorMessage}).`
           : 'Saved offline in IndexedDB. Will auto-sync to Google Cloud Storage when connected.',
       });
+      if (res.synced) {
+        fetchLatestOpenIssues(lockedOutlet.id, true)
+          .then(setOpenIssues)
+          .catch(() => {});
+      }
     } catch (err) {
       setSubmitBanner({
         type: 'error',
@@ -1053,7 +1106,10 @@ export const UserPortal: React.FC<UserPortalProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('reports')}
+            onClick={() => {
+              setActiveTab('reports');
+              void syncUserSessionsAndIssues(true);
+            }}
             className={`flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold transition-colors ${
               activeTab === 'reports'
                 ? 'bg-sky-600 text-white'

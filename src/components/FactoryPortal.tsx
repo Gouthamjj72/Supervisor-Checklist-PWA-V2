@@ -26,8 +26,10 @@ import {
   TOTAL_FACTORY_DEPARTMENTS,
   TOTAL_FACTORY_POINTS,
 } from '../data/factoryChecklists';
+import { useAutoSync } from '../hooks/useAutoSync';
 import {
   buildEmptyDepartmentItems,
+  drainPendingFactorySync,
   evaluateCriticalFailures,
   loadFactoryDayData,
   submitFactoryDepartment,
@@ -169,59 +171,74 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     setTimeout(() => setToastMsg(''), 3500);
   };
 
-  const refreshData = useCallback(async () => {
-    if (!embeddedInAdmin && !factorySession) return;
-    setLoading(true);
-    setErrorMsg('');
-    try {
-      const { submissions: loadedSubs, finalAudit: loadedFinal } =
-        await loadFactoryDayData(auditDate);
-      setSubmissions(loadedSubs);
-      setFinalAudit(loadedFinal);
+  const refreshData = useCallback(
+    async (forceRefresh = false, silent = false) => {
+      if (!embeddedInAdmin && !factorySession) return;
+      if (!silent) setLoading(true);
+      if (!silent) setErrorMsg('');
+      try {
+        const { submissions: loadedSubs, finalAudit: loadedFinal } =
+          await loadFactoryDayData(auditDate, { forceRefresh });
+        setSubmissions(loadedSubs);
+        setFinalAudit(loadedFinal);
 
-      if (loadedFinal) {
-        setFinalResult(
-          loadedFinal.auditResult === 'PENDING'
-            ? 'REINSPECTION REQUIRED'
-            : loadedFinal.auditResult
-        );
-        setFinalRemarks(loadedFinal.finalAuditRemarks);
-        setPhysicalConfirmed(loadedFinal.physicalVerificationConfirmed);
-        setSelfiePhoto(loadedFinal.selfiePhoto);
-        setSelfieCapturedAtIso(loadedFinal.selfieCapturedAtIso);
-      } else {
-        setFinalResult('APPROVED');
-        setFinalRemarks('');
-        setPhysicalConfirmed(false);
-        setSelfiePhoto('');
-        setSelfieCapturedAtIso('');
-      }
-
-      const drafts: Partial<Record<FactoryDepartmentId, FactoryChecklistItemEntry[]>> = {};
-      for (const dept of FACTORY_DEPARTMENTS) {
-        const sub = loadedSubs[dept.id];
-        if (sub) {
-          drafts[dept.id] = sub.items;
+        if (loadedFinal) {
+          setFinalResult(
+            loadedFinal.auditResult === 'PENDING'
+              ? 'REINSPECTION REQUIRED'
+              : loadedFinal.auditResult
+          );
+          setFinalRemarks(loadedFinal.finalAuditRemarks);
+          setPhysicalConfirmed(loadedFinal.physicalVerificationConfirmed);
+          setSelfiePhoto(loadedFinal.selfiePhoto);
+          setSelfieCapturedAtIso(loadedFinal.selfieCapturedAtIso);
         } else {
-          const savedDraft = await getFactoryDraft(`${auditDate}__${dept.id}`);
-          drafts[dept.id] =
-            savedDraft?.items ||
-            buildEmptyDepartmentItems(dept.id, actorUid, actorName);
+          setFinalResult('APPROVED');
+          setFinalRemarks('');
+          setPhysicalConfirmed(false);
+          setSelfiePhoto('');
+          setSelfieCapturedAtIso('');
         }
+
+        const drafts: Partial<Record<FactoryDepartmentId, FactoryChecklistItemEntry[]>> = {};
+        for (const dept of FACTORY_DEPARTMENTS) {
+          const sub = loadedSubs[dept.id];
+          if (sub) {
+            drafts[dept.id] = sub.items;
+          } else {
+            const savedDraft = await getFactoryDraft(`${auditDate}__${dept.id}`);
+            drafts[dept.id] =
+              savedDraft?.items ||
+              buildEmptyDepartmentItems(dept.id, actorUid, actorName);
+          }
+        }
+        setDraftItemsByDept(drafts);
+      } catch (err) {
+        if (!silent) {
+          setErrorMsg(
+            err instanceof Error ? err.message : 'Could not load factory inspection records.'
+          );
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-      setDraftItemsByDept(drafts);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Could not load factory inspection records.'
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [auditDate, firebaseUser, embeddedInAdmin, factorySession, actorUid, actorName]);
+    },
+    [auditDate, firebaseUser, embeddedInAdmin, factorySession, actorUid, actorName]
+  );
 
   useEffect(() => {
-    refreshData();
+    refreshData(false, false);
   }, [refreshData, cloudConnected]);
+
+  useAutoSync({
+    enabled: Boolean((embeddedInAdmin || factorySession) && cloudConnected),
+    topics: ['factory'],
+    intervalMs: 15000,
+    onSync: async () => {
+      await drainPendingFactorySync();
+      await refreshData(true, true);
+    },
+  });
 
   const metrics = useMemo(() => {
     let completedDepts = 0;

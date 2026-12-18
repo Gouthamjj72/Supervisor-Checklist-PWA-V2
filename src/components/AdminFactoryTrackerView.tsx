@@ -22,11 +22,13 @@ import {
   TOTAL_FACTORY_DEPARTMENTS,
   TOTAL_FACTORY_POINTS,
 } from '../data/factoryChecklists';
+import { useAutoSync } from '../hooks/useAutoSync';
 import {
   evaluateCriticalFailures,
   listFactoryAuditHistoryPage,
   loadFactoryDayData,
 } from '../services/factoryService';
+import { subscribeCloudAuth } from '../services/firebase';
 import {
   ChecklistStatus,
   FactoryChecklistItemEntry,
@@ -47,6 +49,7 @@ import {
 
 interface AdminFactoryTrackerViewProps {
   assignments: WorkAssignment[];
+  isActive?: boolean;
   onAssignWork: (prefill: WorkAssignmentDraftPrefill) => void;
 }
 
@@ -82,8 +85,10 @@ function statusBadge(status: ChecklistStatus): {
 
 export const AdminFactoryTrackerView: React.FC<AdminFactoryTrackerViewProps> = ({
   assignments,
+  isActive = true,
   onAssignWork,
 }) => {
+  const [cloudConnected, setCloudConnected] = useState(false);
   const [auditDate, setAuditDate] = useState<string>(getTodayDateString);
   const [submissions, setSubmissions] = useState<
     Partial<Record<FactoryDepartmentId, FactoryDepartmentSubmission>>
@@ -98,9 +103,13 @@ export const AdminFactoryTrackerView: React.FC<AdminFactoryTrackerViewProps> = (
   const [historyNextToken, setHistoryNextToken] = useState<string | null>(null);
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
 
+  useEffect(() => {
+    return subscribeCloudAuth(setCloudConnected);
+  }, []);
+
   const refreshData = useCallback(
-    async (forceRefresh = false) => {
-      setLoading(true);
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setLoading(true);
       try {
         const [dayData, histPage] = await Promise.all([
           loadFactoryDayData(auditDate, { forceRefresh }),
@@ -115,15 +124,24 @@ export const AdminFactoryTrackerView: React.FC<AdminFactoryTrackerViewProps> = (
         setHistory(histPage.items);
         setHistoryNextToken(histPage.nextPageToken);
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [auditDate, historyDateFilter]
   );
 
   useEffect(() => {
-    refreshData(false);
-  }, [refreshData]);
+    if (isActive) {
+      refreshData(false, false);
+    }
+  }, [refreshData, isActive, cloudConnected]);
+
+  useAutoSync({
+    enabled: isActive && cloudConnected,
+    topics: ['factory'],
+    intervalMs: 15000,
+    onSync: () => refreshData(true, true),
+  });
 
   const handleLoadMoreHistory = async () => {
     if (!historyNextToken || loadingMoreHistory) return;

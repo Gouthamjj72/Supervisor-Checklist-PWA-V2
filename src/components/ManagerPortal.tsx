@@ -16,7 +16,8 @@ import {
   Wrench,
 } from 'lucide-react';
 import { PORTAL_LOGIN_CODE } from '../data/checklists';
-import { subscribeOpenIssues } from '../services/auditService';
+import { useAutoSync } from '../hooks/useAutoSync';
+import { fetchLatestOpenIssues, subscribeOpenIssues } from '../services/auditService';
 import {
   ParsedGoogleAuthError,
   parseGoogleAuthError,
@@ -26,6 +27,7 @@ import {
 } from '../services/firebase';
 import {
   createShopComplaint,
+  drainPendingManagerSync,
   loadManagerResolutionsPage,
   loadOutletSessionsForManagerPage,
   loadShopComplaintsPage,
@@ -211,17 +213,17 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
       return;
     }
     return subscribeOpenIssues(selectedOutlet.id, setOpenIssues);
-  }, [selectedOutlet?.id, embeddedInAdmin, managerSession]);
+  }, [selectedOutlet?.id, embeddedInAdmin, managerSession, cloudConnected]);
 
   const refreshOutletWorkspace = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, silent = false) => {
       if (!selectedOutlet?.id || (!embeddedInAdmin && !managerSession)) {
         return;
       }
-      setLoading(true);
-      setErrorMsg('');
+      if (!silent) setLoading(true);
+      if (!silent) setErrorMsg('');
       try {
-        const [sessionsPage, resolutionsPage, complaintsPage] = await Promise.all([
+        const [sessionsPage, resolutionsPage, complaintsPage, latestIssues] = await Promise.all([
           loadOutletSessionsForManagerPage({
             outletId: selectedOutlet.id,
             dateFilter,
@@ -240,22 +242,38 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
             pageSize: 50,
             forceRefresh,
           }),
+          fetchLatestOpenIssues(selectedOutlet.id, forceRefresh),
         ]);
         setSessions(sessionsPage.items);
         setResolutions(resolutionsPage.items);
         setResolutionsNextToken(resolutionsPage.nextPageToken);
         setComplaints(complaintsPage.items);
         setComplaintsNextToken(complaintsPage.nextPageToken);
+        setOpenIssues(latestIssues);
       } catch (err) {
-        setErrorMsg(
-          err instanceof Error ? err.message : 'Could not load shop audit data.'
-        );
+        if (!silent) {
+          setErrorMsg(
+            err instanceof Error ? err.message : 'Could not load outlet maintenance records.'
+          );
+        }
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [selectedOutlet?.id, dateFilter, embeddedInAdmin, managerSession]
   );
+
+  useAutoSync({
+    enabled: Boolean(
+      selectedOutlet?.id && (embeddedInAdmin || managerSession) && cloudConnected
+    ),
+    topics: ['manager', 'open_issues', 'sessions'],
+    intervalMs: 15000,
+    onSync: async () => {
+      await drainPendingManagerSync();
+      await refreshOutletWorkspace(true, true);
+    },
+  });
 
   useEffect(() => {
     refreshOutletWorkspace(false);

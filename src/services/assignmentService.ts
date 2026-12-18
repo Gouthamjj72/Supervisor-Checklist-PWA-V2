@@ -4,6 +4,7 @@ import {
   WorkAssignmentPriority,
   WorkAssignmentStatus,
 } from '../types/audit';
+import { notifyCloudSync } from '../utils/syncEvents';
 import {
   CloudFileMeta,
   DEFAULT_CLOUD_PAGE_SIZE,
@@ -31,7 +32,7 @@ import {
   setAppState,
 } from './offlineDb';
 
-const ASSIGNMENTS_TTL_MS = 3 * 60 * 1000;
+const ASSIGNMENTS_TTL_MS = 5 * 1000;
 
 export function assignmentCloudFileName(
   portal: WorkAssignmentPortal,
@@ -168,9 +169,11 @@ export async function loadWorkAssignmentsPage(options?: {
       const map = new Map<string, WorkAssignment>();
       localRows.forEach((r) => map.set(r.id, r));
 
+      const remoteIds = new Set<string>();
       for (const file of files) {
         const parts = file.name.replace(/\.json$/, '').split('__');
         const expectedId = parts.slice(2).join('__');
+        remoteIds.add(expectedId);
         const existing = map.get(expectedId);
         if (existing?.syncStatus === 'pending_sync') continue;
 
@@ -181,6 +184,15 @@ export async function loadWorkAssignmentsPage(options?: {
           await rememberCloudFileModified(file);
           if (matchesFilter(norm)) {
             map.set(norm.id, norm);
+          }
+        }
+      }
+
+      if (!pageToken && !nextPageToken && !scopeId && !cleanDate) {
+        for (const [localId, localRec] of Array.from(map.entries())) {
+          if (localRec.syncStatus === 'synced' && !remoteIds.has(localId)) {
+            await deleteLocalWorkAssignment(localId);
+            map.delete(localId);
           }
         }
       }
@@ -309,6 +321,7 @@ export async function createWorkAssignment(params: {
         }
       );
       await rememberCloudFileModified(file);
+      notifyCloudSync('assignments');
     } catch {
       const pending = { ...record, syncStatus: 'pending_sync' as const };
       await saveLocalWorkAssignment(pending);
@@ -357,6 +370,7 @@ export async function updateWorkAssignmentStatus(params: {
         }
       );
       await rememberCloudFileModified(file);
+      notifyCloudSync('assignments');
     } catch {
       const pending = { ...updated, syncStatus: 'pending_sync' as const };
       await saveLocalWorkAssignment(pending);
@@ -382,5 +396,39 @@ export async function deleteWorkAssignment(assignmentId: string): Promise<void> 
         await deleteCloudFileByName(assignmentCloudFileName(portal, assignmentId));
       }
     }
+    notifyCloudSync('assignments');
   }
+}
+
+export async function drainPendingAssignmentSync(): Promise<number> {
+  if (!navigator.onLine || !hasCloudStorageAccess()) return 0;
+  let synced = 0;
+
+  try {
+    const all = await getAllLocalWorkAssignments();
+    for (const item of all) {
+      if (item.syncStatus !== 'pending_sync') continue;
+      try {
+        const clean: WorkAssignment = { ...item, syncStatus: 'synced' };
+        const file = await upsertCloudJsonFile(
+          assignmentCloudFileName(item.targetPortal, item.id),
+          clean,
+          { kind: 'work_assignment', targetPortal: item.targetPortal }
+        );
+        await rememberCloudFileModified(file);
+        await saveLocalWorkAssignment(clean);
+        await invalidateCachePrefix('wa_');
+        synced++;
+      } catch (err) {
+        if (isCloudStorageAuthError(err)) return synced;
+      }
+    }
+  } catch {
+    // Ignore IDB read failure
+  }
+
+  if (synced > 0) {
+    notifyCloudSync('assignments');
+  }
+  return synced;
 }

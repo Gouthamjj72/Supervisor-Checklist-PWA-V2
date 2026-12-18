@@ -8,6 +8,7 @@ import {
   ShopComplaintRecord,
 } from '../types/audit';
 import { computeSessionSummary } from '../utils/sessionDiff';
+import { notifyCloudSync } from '../utils/syncEvents';
 import { openIssuesCloudFileName, sessionCloudFileName } from './auditService';
 import {
   CloudFileMeta,
@@ -46,7 +47,7 @@ import {
   setAppState,
 } from './offlineDb';
 
-const MANAGER_CACHE_TTL_MS = 3 * 60 * 1000;
+const MANAGER_CACHE_TTL_MS = 5 * 1000;
 
 export function resolutionCloudFileName(outletId: string, id: string): string {
   return `mgr_res__${outletId}__${id}.json`;
@@ -787,6 +788,7 @@ export async function resolveOutletIssueAsWorkDone(params: {
         console.warn('Could not update open_issues on Google Cloud Storage after resolution:', error);
       }
     }
+    notifyCloudSync(['manager', 'open_issues', 'sessions']);
   }
 
   return { resolution, updatedSessions };
@@ -848,6 +850,7 @@ export async function createShopComplaint(params: {
         }
       );
       await rememberCloudFileModified(file);
+      notifyCloudSync('manager');
     } catch {
       const pending = { ...complaint, syncStatus: 'pending_sync' as const };
       await saveLocalShopComplaint(pending);
@@ -896,6 +899,7 @@ export async function resolveShopComplaint(params: {
         }
       );
       await rememberCloudFileModified(file);
+      notifyCloudSync('manager');
     } catch {
       const pending = { ...updated, syncStatus: 'pending_sync' as const };
       await saveLocalShopComplaint(pending);
@@ -1228,4 +1232,58 @@ export async function loadAllShopComplaintsForAdmin(options?: {
     pageSize: DEFAULT_CLOUD_PAGE_SIZE,
   });
   return items;
+}
+
+export async function drainPendingManagerSync(): Promise<number> {
+  if (!navigator.onLine || !hasCloudStorageAccess()) return 0;
+  let synced = 0;
+
+  try {
+    const resList = await getAllLocalManagerResolutions();
+    for (const res of resList) {
+      if (res.syncStatus !== 'pending_sync') continue;
+      try {
+        const clean: ManagerWorkResolution = { ...res, syncStatus: 'synced' };
+        const file = await upsertCloudJsonFile(
+          resolutionCloudFileName(res.outletId, res.id),
+          clean,
+          { kind: 'manager_resolution', outletId: res.outletId }
+        );
+        await rememberCloudFileModified(file);
+        await saveLocalManagerResolution(clean);
+        await invalidateCachePrefix(`mgr_res_${res.outletId}_`);
+        await invalidateCachePrefix('admin_mgr_res_');
+        synced++;
+      } catch (err) {
+        if (isCloudStorageAuthError(err)) return synced;
+      }
+    }
+
+    const cmpList = await getAllLocalShopComplaints();
+    for (const cmp of cmpList) {
+      if (cmp.syncStatus !== 'pending_sync') continue;
+      try {
+        const clean: ShopComplaintRecord = { ...cmp, syncStatus: 'synced' };
+        const file = await upsertCloudJsonFile(
+          complaintCloudFileName(cmp.outletId, cmp.id),
+          clean,
+          { kind: 'shop_complaint', outletId: cmp.outletId }
+        );
+        await rememberCloudFileModified(file);
+        await saveLocalShopComplaint(clean);
+        await invalidateCachePrefix(`mgr_cmp_${cmp.outletId}_`);
+        await invalidateCachePrefix('admin_shop_cmp_');
+        synced++;
+      } catch (err) {
+        if (isCloudStorageAuthError(err)) return synced;
+      }
+    }
+  } catch {
+    // Ignore IDB read failure
+  }
+
+  if (synced > 0) {
+    notifyCloudSync('manager');
+  }
+  return synced;
 }

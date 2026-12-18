@@ -7,10 +7,12 @@ import {
   RefreshCw,
   UserCheck,
 } from 'lucide-react';
+import { useAutoSync } from '../hooks/useAutoSync';
 import {
   loadPortalWorkAssignments,
   updateWorkAssignmentStatus,
 } from '../services/assignmentService';
+import { subscribeCloudAuth } from '../services/firebase';
 import {
   WorkAssignment,
   WorkAssignmentPortal,
@@ -45,27 +47,42 @@ export const AssignedTasksBanner: React.FC<AssignedTasksBannerProps> = ({
     notes?: string;
   } | null>(null);
 
+  const [cloudConnected, setCloudConnected] = useState(false);
+
+  useEffect(() => {
+    return subscribeCloudAuth(setCloudConnected);
+  }, []);
+
   const refreshTasks = useCallback(
-    async (forceRefresh = false) => {
-      setLoading(true);
-      setErrorMsg('');
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setLoading(true);
+      if (!silent) setErrorMsg('');
       try {
         const list = await loadPortalWorkAssignments(portal, scopeId, { forceRefresh });
         setTasks(list);
       } catch (err) {
-        setErrorMsg(
-          err instanceof Error ? err.message : 'Could not load assigned tasks.'
-        );
+        if (!silent) {
+          setErrorMsg(
+            err instanceof Error ? err.message : 'Could not load assigned tasks.'
+          );
+        }
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [portal, scopeId]
   );
 
   useEffect(() => {
-    refreshTasks(false);
-  }, [refreshTasks]);
+    refreshTasks(false, false);
+  }, [refreshTasks, cloudConnected]);
+
+  useAutoSync({
+    enabled: cloudConnected,
+    topics: ['assignments'],
+    intervalMs: 20000,
+    onSync: () => refreshTasks(true, true),
+  });
 
   const openTasks = useMemo(
     () => tasks.filter((t) => t.status !== 'completed'),

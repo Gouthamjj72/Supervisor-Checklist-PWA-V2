@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   AlertCircle,
@@ -27,18 +27,23 @@ import {
   X,
 } from 'lucide-react';
 import { MANAGEMENT_PIN } from '../data/checklists';
+import { useAutoSync } from '../hooks/useAutoSync';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import {
+  drainPendingAssignmentSync,
   loadWorkAssignmentsPage,
 } from '../services/assignmentService';
 import {
   addCustomOutlet,
   deleteSubmittedSession,
+  drainPendingSyncQueue,
   editSubmittedSession,
   loadAdminSessionsPage,
   registerAdminWithPin,
   reopenLockedSession,
 } from '../services/auditService';
+import { drainPendingFactorySync } from '../services/factoryService';
+import { drainPendingManagerSync } from '../services/managerService';
 import {
   GCS_ROOT_PREFIX,
   getEffectiveGcsBucketName,
@@ -202,41 +207,43 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   }, [outlets, selectedOutletId]);
 
+  const fetchAdminSessions = useCallback(
+    async (forceRefresh = false, silent = false) => {
+      if (!adminSession) return;
+      if (!silent) setLoadingSessions(true);
+      try {
+        const res = await loadAdminSessionsPage({
+          inspectionDate: selectedDate,
+          outletId: outletFilter,
+          pageSize: 50,
+          forceRefresh,
+        });
+        setSessionsForDate(res.items);
+        setSessionsNextToken(res.nextPageToken);
+      } finally {
+        if (!silent) setLoadingSessions(false);
+      }
+    },
+    [adminSession, selectedDate, outletFilter]
+  );
+
   // Load sessions from Google Cloud Storage (limit 50 + pagination) + IndexedDB for selectedDate & outletFilter
   useEffect(() => {
     if (!adminSession) return;
-    let active = true;
-    setLoadingSessions(true);
-    loadAdminSessionsPage({
-      inspectionDate: selectedDate,
-      outletId: outletFilter,
-      pageSize: 50,
-    })
-      .then((res) => {
-        if (!active) return;
-        setSessionsForDate(res.items);
-        setSessionsNextToken(res.nextPageToken);
-      })
-      .finally(() => {
-        if (active) setLoadingSessions(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [adminSession, selectedDate, outletFilter, cloudConnected]);
+    fetchAdminSessions(false, false);
+  }, [adminSession, cloudConnected, fetchAdminSessions]);
 
   const handleManualRefreshSessions = async () => {
     if (!adminSession) return;
     setLoadingSessions(true);
     try {
-      const res = await loadAdminSessionsPage({
-        inspectionDate: selectedDate,
-        outletId: outletFilter,
-        pageSize: 50,
-        forceRefresh: true,
-      });
-      setSessionsForDate(res.items);
-      setSessionsNextToken(res.nextPageToken);
+      await Promise.all([
+        drainPendingSyncQueue(),
+        drainPendingFactorySync(),
+        drainPendingManagerSync(),
+        drainPendingAssignmentSync(),
+      ]);
+      await fetchAdminSessions(true, false);
     } finally {
       setLoadingSessions(false);
     }
@@ -263,17 +270,20 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   };
 
-  const refreshAssignments = async (forceRefresh = false) => {
-    if (!adminSession) return;
-    setLoadingAssignments(true);
-    try {
-      const res = await loadWorkAssignmentsPage({ pageSize: 50, forceRefresh });
-      setAssignments(res.items);
-      setAssignmentsNextToken(res.nextPageToken);
-    } finally {
-      setLoadingAssignments(false);
-    }
-  };
+  const refreshAssignments = useCallback(
+    async (forceRefresh = false, silent = false) => {
+      if (!adminSession) return;
+      if (!silent) setLoadingAssignments(true);
+      try {
+        const res = await loadWorkAssignmentsPage({ pageSize: 50, forceRefresh });
+        setAssignments(res.items);
+        setAssignmentsNextToken(res.nextPageToken);
+      } finally {
+        if (!silent) setLoadingAssignments(false);
+      }
+    },
+    [adminSession]
+  );
 
   const handleLoadMoreAssignments = async () => {
     if (!adminSession || !assignmentsNextToken || loadingMoreAssignments) return;
@@ -298,9 +308,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
   useEffect(() => {
     if (!adminSession) return;
-    refreshAssignments(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adminSession, cloudConnected]);
+    refreshAssignments(false, false);
+  }, [adminSession, cloudConnected, refreshAssignments]);
+
+  // Live auto-sync for Outlets Tracker and Work Assignments (on cross-tab updates, focus, online, and 15s poll)
+  useAutoSync({
+    enabled: Boolean(adminSession && cloudConnected && isOnline && adminWorkspace === 'outlet_tracker'),
+    topics: ['sessions', 'manager', 'open_issues'],
+    intervalMs: 15000,
+    onSync: () => fetchAdminSessions(true, true),
+  });
+
+  useAutoSync({
+    enabled: Boolean(adminSession && cloudConnected && isOnline),
+    topics: ['assignments'],
+    intervalMs: 20000,
+    onSync: () => refreshAssignments(true, true),
+  });
 
   const selectAdminWorkspace = (tab: AdminWorkspaceTab) => {
     setVisitedWorkspaces((prev) => {
@@ -310,6 +334,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       return next;
     });
     setAdminWorkspace(tab);
+    if (tab === 'outlet_tracker') {
+      void fetchAdminSessions(true, true);
+    } else if (tab === 'assignments') {
+      void refreshAssignments(true, true);
+    }
   };
 
   const openAssignWorkModal = (prefill: WorkAssignmentDraftPrefill | null) => {
@@ -510,11 +539,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
     setReopening(true);
     try {
-      await reopenLockedSession(
+      const reopened = await reopenLockedSession(
         reopenTarget,
         reopenManager.trim(),
         reopenReason.trim(),
         reopenPin.trim()
+      );
+      setSessionsForDate((prev) =>
+        prev.map((s) => (s.id === reopened.id ? reopened : s))
+      );
+      setActionBanner(
+        `Reopened ${reopened.outletName} (${
+          reopened.batchType === 'morning' ? 'Morning' : 'Evening'
+        }) for correction.`
       );
       setReopenTarget(null);
       setReopenPin('');
@@ -859,6 +896,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           <div className={adminWorkspace === 'factory_tracker' ? '' : 'hidden'}>
             <AdminFactoryTrackerView
               assignments={assignments}
+              isActive={adminWorkspace === 'factory_tracker'}
               onAssignWork={openAssignWorkModal}
             />
           </div>
@@ -869,6 +907,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             <AdminManagerTrackerView
               outlets={outlets}
               assignments={assignments}
+              isActive={adminWorkspace === 'manager_tracker'}
               onAssignWork={openAssignWorkModal}
             />
           </div>
