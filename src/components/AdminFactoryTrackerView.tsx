@@ -27,6 +27,8 @@ import {
   evaluateCriticalFailures,
   listFactoryAuditHistoryPage,
   loadFactoryDayData,
+  subscribeFactoryAuditHistory,
+  subscribeFactoryDayData,
 } from '../services/factoryService';
 import { subscribeCloudAuth } from '../services/firebase';
 import {
@@ -131,16 +133,43 @@ export const AdminFactoryTrackerView: React.FC<AdminFactoryTrackerViewProps> = (
   );
 
   useEffect(() => {
-    if (isActive) {
-      refreshData(false, false);
-    }
-  }, [refreshData, isActive, cloudConnected]);
+    if (!isActive) return;
+    setLoading(true);
+    let pending = 2;
+    const finishOne = () => {
+      pending = Math.max(0, pending - 1);
+      if (pending === 0) setLoading(false);
+    };
+    let dayInit = false;
+    let histInit = false;
+
+    const unsubDay = subscribeFactoryDayData(auditDate, ({ submissions: s, finalAudit: fa }) => {
+      setSubmissions(s);
+      setFinalAudit(fa);
+      if (!dayInit) {
+        dayInit = true;
+        finishOne();
+      }
+    });
+    const unsubHist = subscribeFactoryAuditHistory((rows) => {
+      setHistory(rows);
+      if (!histInit) {
+        histInit = true;
+        finishOne();
+      }
+    }, historyDateFilter);
+
+    return () => {
+      unsubDay();
+      unsubHist();
+    };
+  }, [isActive, auditDate, historyDateFilter, cloudConnected]);
 
   useAutoSync({
     enabled: isActive && cloudConnected,
     topics: ['factory'],
-    intervalMs: 15000,
-    onSync: () => refreshData(true, true),
+    intervalMs: 45000,
+    onSync: () => refreshData(false, true),
   });
 
   const handleLoadMoreHistory = async () => {

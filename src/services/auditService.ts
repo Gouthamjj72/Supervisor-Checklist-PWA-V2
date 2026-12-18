@@ -1,4 +1,18 @@
 import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
   DEFAULT_APPLIANCES,
   DEFAULT_CONTAINERS,
   DEFAULT_OUTLETS,
@@ -34,8 +48,13 @@ import {
 } from './cloudStorageService';
 import {
   auth,
+  db,
   hasCloudStorageAccess,
   isTransientOfflineError,
+  OperationType,
+  reportFirestoreListenerError,
+  stripUndefined,
+  tsToIso,
 } from './firebase';
 import {
   deleteDraft,
@@ -98,10 +117,20 @@ async function rememberCloudFileModified(file: CloudFileMeta): Promise<void> {
 }
 
 function normalizeSessionRecord(
-  data: Partial<InspectionSessionRecord>,
+  data: Partial<InspectionSessionRecord> & {
+    updatedAt?: unknown;
+    submittedAt?: unknown;
+  },
   fallbackId = ''
 ): InspectionSessionRecord {
-  const originalIso = String(data.originalSubmittedAtIso || new Date().toISOString());
+  const fallbackNow = new Date().toISOString();
+  const originalIso = String(
+    data.originalSubmittedAtIso || tsToIso(data.submittedAt, fallbackNow)
+  );
+  const resolvedUpdatedIso = tsToIso(
+    data.updatedAt,
+    String(data.updatedAtIso || originalIso)
+  );
   return {
     id: String(data.id || fallbackId),
     inspectionDate: String(data.inspectionDate || ''),
@@ -113,7 +142,7 @@ function normalizeSessionRecord(
     supervisorEmail: String(data.supervisorEmail || ''),
     status: data.status === 'reopened' ? 'reopened' : 'locked',
     originalSubmittedAtIso: originalIso,
-    updatedAtIso: String(data.updatedAtIso || originalIso),
+    updatedAtIso: resolvedUpdatedIso,
     checklistItems: Array.isArray(data.checklistItems) ? data.checklistItems : [],
     appliances: Array.isArray(data.appliances) ? data.appliances : [],
     containers: Array.isArray(data.containers) ? data.containers : [],
@@ -144,11 +173,31 @@ function normalizeSessionRecord(
 }
 
 export async function registerAdminWithPin(
-  _uid: string,
-  _email: string,
-  _pin: string
+  uid: string,
+  email: string,
+  pin: string
 ): Promise<void> {
-  // No Firestore admin doc needed; Management Portal verifies Google Sign-In + Management PIN directly.
+  if (
+    !navigator.onLine ||
+    !auth.currentUser ||
+    auth.currentUser.uid !== uid ||
+    !auth.currentUser.emailVerified ||
+    pin !== MANAGEMENT_PIN
+  ) {
+    return;
+  }
+  try {
+    await setDoc(doc(db, 'admins', uid), {
+      uid,
+      email: auth.currentUser.email || email,
+      createdAt: serverTimestamp(),
+      authPin: pin,
+    });
+  } catch (err) {
+    if (!isTransientOfflineError(err)) {
+      console.warn('Could not register admin UID in Firestore:', err);
+    }
+  }
 }
 
 function mergeOutlets(remoteOutlets: Outlet[]): Outlet[] {
@@ -193,19 +242,60 @@ export async function fetchLatestOutlets(forceRefresh = false): Promise<Outlet[]
 
 export function subscribeOutlets(onUpdate: (outlets: Outlet[]) => void): () => void {
   let active = true;
+  let cachedOrGcsOutlets: Outlet[] = [];
+  let firestoreOutlets: Outlet[] = [];
+
+  const emit = () => {
+    if (!active) return;
+    const merged = mergeOutlets([...cachedOrGcsOutlets, ...firestoreOutlets]);
+    void saveCachedOutlets(merged);
+    onUpdate(merged);
+  };
 
   getCachedOutlets().then(async (cached) => {
     if (!active) return;
-    onUpdate(mergeOutlets(cached));
+    cachedOrGcsOutlets = cached;
+    emit();
 
     const latest = await fetchLatestOutlets(false);
     if (active) {
-      onUpdate(latest);
+      cachedOrGcsOutlets = latest;
+      emit();
     }
   });
 
+  const outletsQuery = query(
+    collection(db, 'outlets'),
+    where('number', '>=', 1),
+    orderBy('number', 'asc'),
+    limit(50)
+  );
+  const unsubFirestore = onSnapshot(
+    outletsQuery,
+    (snapshot) => {
+      if (!active) return;
+      firestoreOutlets = snapshot.docs.map((d) => {
+        const raw = d.data() as Partial<Outlet> & { createdAt?: unknown };
+        return {
+          id: String(raw.id || d.id),
+          number: Number(raw.number || 1),
+          name: String(raw.name || ''),
+          shortName: String(raw.shortName || ''),
+          isDefault: Boolean(raw.isDefault),
+          createdBy: String(raw.createdBy || 'Staff'),
+          createdAtIso: tsToIso(raw.createdAt, raw.createdAtIso),
+        };
+      });
+      emit();
+    },
+    (err) => {
+      reportFirestoreListenerError(err, OperationType.LIST, 'outlets');
+    }
+  );
+
   return () => {
     active = false;
+    unsubFirestore();
   };
 }
 
@@ -213,7 +303,7 @@ export async function addCustomOutlet(
   shortNameInput: string,
   existingOutlets: Outlet[],
   createdBy: string,
-  _useManagementPin: boolean
+  useManagementPin: boolean
 ): Promise<Outlet> {
   const trimmed = shortNameInput.trim().replace(/\s+/g, ' ');
   const nextNumber =
@@ -239,10 +329,29 @@ export async function addCustomOutlet(
   await markCacheFresh('outlets_fetched_at');
 
   if (navigator.onLine && hasCloudStorageAccess()) {
-    await upsertCloudJsonFile('outlets.json', {
-      updatedAtIso: new Date().toISOString(),
-      outlets: merged,
+    const firestoreWrite = setDoc(
+      doc(db, 'outlets', outlet.id),
+      stripUndefined({
+        id: outlet.id,
+        number: outlet.number,
+        name: outlet.name,
+        shortName: outlet.shortName,
+        isDefault: false,
+        createdBy: outlet.createdBy,
+        createdAt: serverTimestamp(),
+        ...(useManagementPin ? { authPin: MANAGEMENT_PIN } : {}),
+      })
+    ).catch((err) => {
+      console.warn('Firestore outlet write failed; GCS backup continues:', err);
     });
+
+    await Promise.all([
+      firestoreWrite,
+      upsertCloudJsonFile('outlets.json', {
+        updatedAtIso: new Date().toISOString(),
+        outlets: merged,
+      }),
+    ]);
     notifyCloudSync('outlets');
   }
 
@@ -289,8 +398,29 @@ export function subscribeChecklistConfig(
     }
   });
 
+  const unsubFirestore = onSnapshot(
+    doc(db, 'checklist_configs', configId),
+    (snapshot) => {
+      if (!active || !snapshot.exists()) return;
+      const raw = snapshot.data() as { items?: ConfigListItem[] };
+      if (Array.isArray(raw.items) && raw.items.length > 0) {
+        void saveCachedConfig(configId, raw.items);
+        void markCacheFresh(`config_${configId}_at`);
+        onUpdate(raw.items);
+      }
+    },
+    (err) => {
+      reportFirestoreListenerError(
+        err,
+        OperationType.GET,
+        `checklist_configs/${configId}`
+      );
+    }
+  );
+
   return () => {
     active = false;
+    unsubFirestore();
   };
 }
 
@@ -298,7 +428,7 @@ export async function saveChecklistConfig(
   configId: 'appliances' | 'containers',
   items: ConfigListItem[],
   updatedBy: string,
-  _useManagementPin: boolean
+  useManagementPin: boolean
 ): Promise<void> {
   const cleanItems = items.map((it) => ({
     id: it.id,
@@ -310,12 +440,28 @@ export async function saveChecklistConfig(
 
   if (!navigator.onLine || !hasCloudStorageAccess()) return;
 
-  await upsertCloudJsonFile(`config__${configId}.json`, {
-    id: configId,
-    items: cleanItems,
-    updatedBy: updatedBy || 'Supervisor',
-    updatedAtIso: new Date().toISOString(),
+  const firestoreWrite = setDoc(
+    doc(db, 'checklist_configs', configId),
+    stripUndefined({
+      id: configId,
+      items: cleanItems,
+      updatedBy: updatedBy || 'Supervisor',
+      updatedAt: serverTimestamp(),
+      ...(useManagementPin ? { authPin: MANAGEMENT_PIN } : {}),
+    })
+  ).catch((err) => {
+    console.warn(`Firestore ${configId} config write failed; GCS backup continues:`, err);
   });
+
+  await Promise.all([
+    firestoreWrite,
+    upsertCloudJsonFile(`config__${configId}.json`, {
+      id: configId,
+      items: cleanItems,
+      updatedBy: updatedBy || 'Supervisor',
+      updatedAtIso: new Date().toISOString(),
+    }),
+  ]);
   notifyCloudSync('config');
 }
 
@@ -375,13 +521,47 @@ export function subscribeOpenIssues(
     if (cached) onUpdate(cached);
 
     const latest = await fetchLatestOpenIssues(outletId, false);
-    if (active) {
+    if (active && latest) {
       onUpdate(latest);
     }
   });
 
+  const unsubFirestore = onSnapshot(
+    doc(db, 'outlet_open_issues', outletId),
+    (snapshot) => {
+      if (!active || !snapshot.exists()) return;
+      const raw = snapshot.data() as Partial<OutletOpenIssues> & {
+        updatedAt?: unknown;
+      };
+      const parsed: OutletOpenIssues = {
+        outletId: String(raw.outletId || outletId),
+        updatedAtIso: tsToIso(raw.updatedAt, new Date().toISOString()),
+        openChecklistItems: Array.isArray(raw.openChecklistItems)
+          ? raw.openChecklistItems
+          : [],
+        openAppliances: Array.isArray(raw.openAppliances)
+          ? raw.openAppliances
+          : [],
+        openContainers: Array.isArray(raw.openContainers)
+          ? raw.openContainers
+          : [],
+      };
+      void saveCachedOpenIssues(parsed);
+      void markCacheFresh(`open_issues_${outletId}_at`);
+      onUpdate(parsed);
+    },
+    (err) => {
+      reportFirestoreListenerError(
+        err,
+        OperationType.GET,
+        `outlet_open_issues/${outletId}`
+      );
+    }
+  );
+
   return () => {
     active = false;
+    unsubFirestore();
   };
 }
 
@@ -430,6 +610,26 @@ function applySessionToIssueMaps(
   }
 }
 
+async function persistOpenIssuesToFirestore(nextIssues: OutletOpenIssues): Promise<void> {
+  if (!navigator.onLine || !auth.currentUser) return;
+  try {
+    await setDoc(
+      doc(db, 'outlet_open_issues', nextIssues.outletId),
+      stripUndefined({
+        outletId: nextIssues.outletId,
+        updatedAt: serverTimestamp(),
+        openChecklistItems: nextIssues.openChecklistItems.slice(0, 30),
+        openAppliances: nextIssues.openAppliances.slice(0, 30),
+        openContainers: nextIssues.openContainers.slice(0, 20),
+      })
+    );
+  } catch (err) {
+    if (!isTransientOfflineError(err)) {
+      console.warn('Could not sync outlet open issues to Firestore:', err);
+    }
+  }
+}
+
 async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<void> {
   const existing = (await getCachedOpenIssues(session.outletId)) || {
     outletId: session.outletId,
@@ -461,10 +661,13 @@ async function syncOutletOpenIssues(session: InspectionSessionRecord): Promise<v
 
   if (navigator.onLine && hasCloudStorageAccess()) {
     try {
-      await upsertCloudJsonFile(openIssuesCloudFileName(session.outletId), nextIssues, {
-        kind: 'open_issues',
-        outletId: session.outletId,
-      });
+      await Promise.all([
+        persistOpenIssuesToFirestore(nextIssues),
+        upsertCloudJsonFile(openIssuesCloudFileName(session.outletId), nextIssues, {
+          kind: 'open_issues',
+          outletId: session.outletId,
+        }),
+      ]);
       notifyCloudSync('open_issues');
     } catch (error) {
       if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
@@ -536,10 +739,13 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
 
   if (navigator.onLine && hasCloudStorageAccess()) {
     try {
-      await upsertCloudJsonFile(openIssuesCloudFileName(outletId), nextIssues, {
-        kind: 'open_issues',
-        outletId,
-      });
+      await Promise.all([
+        persistOpenIssuesToFirestore(nextIssues),
+        upsertCloudJsonFile(openIssuesCloudFileName(outletId), nextIssues, {
+          kind: 'open_issues',
+          outletId,
+        }),
+      ]);
       notifyCloudSync('open_issues');
     } catch (error) {
       if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
@@ -552,6 +758,24 @@ async function recomputeOutletOpenIssues(outletId: string): Promise<void> {
 export async function checkExistingSessionStatus(
   sessionId: string
 ): Promise<'none' | 'locked' | 'reopened'> {
+  if (navigator.onLine && auth.currentUser) {
+    try {
+      const snap = await getDoc(doc(db, 'inspection_sessions', sessionId));
+      if (snap.exists()) {
+        const norm = normalizeSessionRecord(
+          snap.data() as Partial<InspectionSessionRecord> & {
+            updatedAt?: unknown;
+            submittedAt?: unknown;
+          },
+          sessionId
+        );
+        await saveLocalSession(norm);
+        return norm.status;
+      }
+    } catch {
+      // Fall back to local/GCS check
+    }
+  }
   const local = await getLocalSession(sessionId);
   if (local) {
     return local.status;
@@ -665,18 +889,125 @@ function cleanSessionPayload(session: InspectionSessionRecord): InspectionSessio
   };
 }
 
-async function writeSessionToCloud(session: InspectionSessionRecord): Promise<void> {
+function buildFirestoreSessionBase(payload: InspectionSessionRecord) {
+  return stripUndefined({
+    id: payload.id,
+    inspectionDate: payload.inspectionDate,
+    outletId: payload.outletId,
+    outletName: payload.outletName,
+    batchType: payload.batchType,
+    supervisorUid: payload.supervisorUid,
+    supervisorName: payload.supervisorName,
+    supervisorEmail: payload.supervisorEmail,
+    status: payload.status,
+    originalSubmittedAtIso: payload.originalSubmittedAtIso,
+    checklistItems: payload.checklistItems,
+    appliances: payload.appliances,
+    containers: payload.containers,
+    absentStaff: payload.absentStaff || [],
+    selfiePhoto: payload.selfiePhoto,
+    selfieCapturedAt: payload.selfieCapturedAt,
+    supervisorApproved: payload.supervisorApproved,
+    summary: payload.summary,
+    reopenHistory: payload.reopenHistory || [],
+    editHistory: payload.editHistory || [],
+  });
+}
+
+async function writeSessionToFirestore(
+  payload: InspectionSessionRecord,
+  options?: {
+    mode?: 'submit' | 'supervisor_edit' | 'admin_edit';
+  }
+): Promise<void> {
+  if (!navigator.onLine || !auth.currentUser) return;
+  const mode = options?.mode || 'submit';
+  const docRef = doc(db, 'inspection_sessions', payload.id);
+  const base = buildFirestoreSessionBase(payload);
+
+  try {
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) {
+      if (payload.supervisorUid === auth.currentUser.uid && payload.status === 'locked') {
+        await setDoc(docRef, {
+          ...base,
+          submittedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return;
+    }
+
+    const existing = snap.data() as { status?: string; supervisorUid?: string };
+    if (mode === 'admin_edit') {
+      await updateDoc(docRef, {
+        status: 'locked',
+        updatedAt: serverTimestamp(),
+        checklistItems: base.checklistItems,
+        appliances: base.appliances,
+        containers: base.containers,
+        absentStaff: base.absentStaff,
+        summary: base.summary,
+        editHistory: base.editHistory,
+        editPin: MANAGEMENT_PIN,
+      });
+      return;
+    }
+
+    if (mode === 'supervisor_edit' || (existing.status === 'locked' && base.editHistory.length >= 1)) {
+      await updateDoc(docRef, {
+        updatedAt: serverTimestamp(),
+        checklistItems: base.checklistItems,
+        appliances: base.appliances,
+        containers: base.containers,
+        absentStaff: base.absentStaff,
+        selfiePhoto: base.selfiePhoto,
+        selfieCapturedAt: base.selfieCapturedAt,
+        supervisorApproved: base.supervisorApproved,
+        summary: base.summary,
+        supervisorName: base.supervisorName,
+        supervisorEmail: base.supervisorEmail,
+        editHistory: base.editHistory,
+      });
+      return;
+    }
+
+    if (existing.status === 'reopened') {
+      await updateDoc(docRef, {
+        status: 'locked',
+        updatedAt: serverTimestamp(),
+        checklistItems: base.checklistItems,
+        appliances: base.appliances,
+        containers: base.containers,
+        absentStaff: base.absentStaff,
+        selfiePhoto: base.selfiePhoto,
+        selfieCapturedAt: base.selfieCapturedAt,
+        supervisorApproved: base.supervisorApproved,
+        summary: base.summary,
+        supervisorName: base.supervisorName,
+        supervisorEmail: base.supervisorEmail,
+        editHistory: base.editHistory,
+      });
+    }
+  } catch (err) {
+    console.warn('Firestore inspection_sessions write failed; GCS backup continues:', err);
+  }
+}
+
+async function writeSessionToCloud(
+  session: InspectionSessionRecord,
+  options?: { mode?: 'submit' | 'supervisor_edit' | 'admin_edit' }
+): Promise<void> {
   const payload = cleanSessionPayload(session);
-  const file = await upsertCloudJsonFile(
-    sessionCloudFileName(session.id),
-    payload,
-    {
+  const [, file] = await Promise.all([
+    writeSessionToFirestore(payload, options),
+    upsertCloudJsonFile(sessionCloudFileName(session.id), payload, {
       kind: 'inspection_session',
       inspectionDate: payload.inspectionDate,
       outletId: payload.outletId,
       supervisorUid: payload.supervisorUid,
-    }
-  );
+    }),
+  ]);
   await rememberCloudFileModified(file);
 }
 
@@ -705,7 +1036,7 @@ export async function submitInspectionSession(
 
   if (canSyncCloud) {
     try {
-      await writeSessionToCloud(lockedRecord);
+      await writeSessionToCloud(lockedRecord, { mode: 'submit' });
       await syncOutletOpenIssues(lockedRecord);
       await saveLocalSession({ ...lockedRecord, syncStatus: 'synced' });
       await removeQueuedSyncItem(lockedRecord.id);
@@ -808,7 +1139,9 @@ export async function editSubmittedSession(params: {
 
   if (canSyncCloud) {
     try {
-      await writeSessionToCloud(updatedSession);
+      await writeSessionToCloud(updatedSession, {
+        mode: editedByRole === 'admin' ? 'admin_edit' : 'supervisor_edit',
+      });
       await recomputeOutletOpenIssues(updatedSession.outletId);
       await saveLocalSession({ ...updatedSession, syncStatus: 'synced' });
       await removeQueuedSyncItem(updatedSession.id);
@@ -843,7 +1176,12 @@ export async function deleteSubmittedSession(
   await invalidateCacheKey(`session_check_${session.id}_at`);
 
   if (navigator.onLine && hasCloudStorageAccess()) {
-    await deleteCloudFileByName(sessionCloudFileName(session.id));
+    await Promise.all([
+      deleteDoc(doc(db, 'inspection_sessions', session.id)).catch((err) => {
+        console.warn('Could not delete session from Firestore:', err);
+      }),
+      deleteCloudFileByName(sessionCloudFileName(session.id)),
+    ]);
     await recomputeOutletOpenIssues(session.outletId);
     notifyCloudSync(['sessions', 'open_issues', 'manager']);
   }
@@ -857,7 +1195,7 @@ export async function drainPendingSyncQueue(): Promise<number> {
     if (!hasCloudStorageAccess()) break;
     if (item.session.supervisorUid !== auth.currentUser.uid) continue;
     try {
-      await writeSessionToCloud(item.session);
+      await writeSessionToCloud(item.session, { mode: 'submit' });
       await syncOutletOpenIssues(item.session);
       await saveLocalSession({ ...item.session, syncStatus: 'synced' });
       await removeQueuedSyncItem(item.id);
@@ -1008,29 +1346,139 @@ export async function loadSupervisorOutletSessionsPage(params: {
 export function subscribeSupervisorOutletSessions(
   supervisorUid: string,
   outletId: string,
-  onUpdate: (sessions: InspectionSessionRecord[]) => void
+  onUpdate: (sessions: InspectionSessionRecord[]) => void,
+  options?: { activeSessionId?: string; reportDate?: string }
 ): () => void {
   let active = true;
+  const sessionMap = new Map<string, InspectionSessionRecord>();
 
-  const loadAndSync = async () => {
+  const emitSorted = () => {
+    if (!active) return;
+    const rows = Array.from(sessionMap.values())
+      .filter((s) => s.outletId === outletId)
+      .sort(
+        (a, b) =>
+          b.inspectionDate.localeCompare(a.inspectionDate) ||
+          b.batchType.localeCompare(a.batchType)
+      );
+    onUpdate(rows);
+  };
+
+  const loadInitial = async () => {
     const localRows = await getScopedSupervisorSessions(supervisorUid, outletId);
     if (!active) return;
-    onUpdate(localRows);
+    localRows.forEach((r) => sessionMap.set(r.id, r));
+    emitSorted();
 
     const { items } = await loadSupervisorOutletSessionsPage({
       supervisorUid,
       outletId,
       pageSize: DEFAULT_CLOUD_PAGE_SIZE,
     });
-    if (active) {
-      onUpdate(items);
-    }
+    if (!active) return;
+    items.forEach((r) => {
+      const curr = sessionMap.get(r.id);
+      if (!curr || curr.updatedAtIso <= r.updatedAtIso) {
+        sessionMap.set(r.id, r);
+      }
+    });
+    emitSorted();
   };
 
-  loadAndSync();
+  void loadInitial();
+
+  const unsubs: Array<() => void> = [];
+  if (auth.currentUser) {
+    const supQuery = query(
+      collection(db, 'inspection_sessions'),
+      where('supervisorUid', '==', supervisorUid),
+      limit(50)
+    );
+    unsubs.push(
+      onSnapshot(
+        supQuery,
+        (snapshot) => {
+          if (!active) return;
+          for (const change of snapshot.docChanges()) {
+            const raw = change.doc.data() as Partial<InspectionSessionRecord> & {
+              updatedAt?: unknown;
+              submittedAt?: unknown;
+            };
+            const norm = normalizeSessionRecord(raw, change.doc.id);
+            if (norm.outletId !== outletId) continue;
+            if (change.type === 'removed') {
+              sessionMap.delete(norm.id);
+              void deleteLocalSession(norm.id);
+            } else {
+              const curr = sessionMap.get(norm.id);
+              if (curr?.syncStatus !== 'pending_sync') {
+                sessionMap.set(norm.id, norm);
+                void saveLocalSession(norm);
+              }
+            }
+          }
+          emitSorted();
+        },
+        (err) => {
+          reportFirestoreListenerError(err, OperationType.LIST, 'inspection_sessions');
+        }
+      )
+    );
+
+    const watchedDocIds = new Set<string>();
+    if (options?.activeSessionId) {
+      watchedDocIds.add(options.activeSessionId);
+    }
+    if (options?.reportDate) {
+      watchedDocIds.add(`${options.reportDate}__${outletId}__morning`);
+      watchedDocIds.add(`${options.reportDate}__${outletId}__evening`);
+    }
+
+    for (const docId of watchedDocIds) {
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'inspection_sessions', docId),
+          (snap) => {
+            if (!active) return;
+            if (!snap.exists()) {
+              const curr = sessionMap.get(docId);
+              if (curr && curr.syncStatus === 'synced') {
+                sessionMap.delete(docId);
+                void deleteLocalSession(docId);
+                emitSorted();
+              }
+              return;
+            }
+            const norm = normalizeSessionRecord(
+              snap.data() as Partial<InspectionSessionRecord> & {
+                updatedAt?: unknown;
+                submittedAt?: unknown;
+              },
+              docId
+            );
+            if (norm.outletId !== outletId) return;
+            const curr = sessionMap.get(norm.id);
+            if (curr?.syncStatus !== 'pending_sync') {
+              sessionMap.set(norm.id, norm);
+              void saveLocalSession(norm);
+              emitSorted();
+            }
+          },
+          (err) => {
+            reportFirestoreListenerError(
+              err,
+              OperationType.GET,
+              `inspection_sessions/${docId}`
+            );
+          }
+        )
+      );
+    }
+  }
 
   return () => {
     active = false;
+    unsubs.forEach((u) => u());
   };
 }
 
@@ -1174,26 +1622,80 @@ export function subscribeAdminSessionsByDate(
 ): () => void {
   let active = true;
   const cleanOutlet = outletId && outletId !== 'all' ? outletId : '';
+  const sessionMap = new Map<string, InspectionSessionRecord>();
+
+  const emitFiltered = () => {
+    if (!active) return;
+    const rows = Array.from(sessionMap.values()).filter(
+      (s) =>
+        s.inspectionDate === inspectionDate &&
+        (!cleanOutlet || s.outletId === cleanOutlet)
+    );
+    onUpdate(rows);
+  };
 
   getLocalSessionsByDate(inspectionDate).then(async (cached) => {
     if (!active) return;
-    const filteredCached = cleanOutlet
-      ? cached.filter((s) => s.outletId === cleanOutlet)
-      : cached;
-    onUpdate(filteredCached);
+    cached.forEach((s) => sessionMap.set(s.id, s));
+    emitFiltered();
+
     if (!navigator.onLine || !hasCloudStorageAccess()) return;
     const updated = await refreshAdminSessionsByDate(
       inspectionDate,
       false,
       cleanOutlet || undefined
     );
-    if (active) {
-      onUpdate(updated);
-    }
+    if (!active) return;
+    updated.forEach((s) => {
+      const curr = sessionMap.get(s.id);
+      if (!curr || curr.updatedAtIso <= s.updatedAtIso) {
+        sessionMap.set(s.id, s);
+      }
+    });
+    emitFiltered();
   });
+
+  let unsubFirestore: () => void = () => {};
+  if (auth.currentUser) {
+    const q = query(
+      collection(db, 'inspection_sessions'),
+      where('inspectionDate', '==', inspectionDate),
+      limit(60)
+    );
+    unsubFirestore = onSnapshot(
+      q,
+      (snapshot) => {
+        if (!active) return;
+        for (const change of snapshot.docChanges()) {
+          const norm = normalizeSessionRecord(
+            change.doc.data() as Partial<InspectionSessionRecord> & {
+              updatedAt?: unknown;
+              submittedAt?: unknown;
+            },
+            change.doc.id
+          );
+          if (change.type === 'removed') {
+            sessionMap.delete(norm.id);
+            void deleteLocalSession(norm.id);
+          } else {
+            const curr = sessionMap.get(norm.id);
+            if (curr?.syncStatus !== 'pending_sync') {
+              sessionMap.set(norm.id, norm);
+              void saveLocalSession(norm);
+            }
+          }
+        }
+        emitFiltered();
+      },
+      (err) => {
+        reportFirestoreListenerError(err, OperationType.LIST, 'inspection_sessions');
+      }
+    );
+  }
 
   return () => {
     active = false;
+    unsubFirestore();
   };
 }
 
@@ -1218,7 +1720,23 @@ export async function reopenLockedSession(
     previousSubmittedAtIso: session.updatedAtIso || session.originalSubmittedAtIso,
   };
 
-  const nextHistory = [...(session.reopenHistory || []), reopenEntry];
+  let baseHistory = session.reopenHistory || [];
+  if (navigator.onLine && auth.currentUser) {
+    try {
+      const snap = await getDoc(doc(db, 'inspection_sessions', session.id));
+      if (snap.exists()) {
+        const remoteHistory = (snap.data() as { reopenHistory?: ReopenRecord[] })
+          .reopenHistory;
+        if (Array.isArray(remoteHistory)) {
+          baseHistory = remoteHistory;
+        }
+      }
+    } catch {
+      // keep session.reopenHistory
+    }
+  }
+
+  const nextHistory = [...baseHistory, reopenEntry];
   const updated: InspectionSessionRecord = {
     ...session,
     status: 'reopened',
@@ -1235,12 +1753,33 @@ export async function reopenLockedSession(
 
   if (navigator.onLine && hasCloudStorageAccess()) {
     try {
-      const file = await upsertCloudJsonFile(sessionCloudFileName(session.id), updated, {
-        kind: 'inspection_session',
-        inspectionDate: updated.inspectionDate,
-        outletId: updated.outletId,
-        supervisorUid: updated.supervisorUid,
-      });
+      const docRef = doc(db, 'inspection_sessions', session.id);
+      const firestoreReopen = getDoc(docRef)
+        .then((snap) => {
+          if (!snap.exists()) return;
+          return updateDoc(
+            docRef,
+            stripUndefined({
+              status: 'reopened',
+              reopenHistory: nextHistory,
+              updatedAt: serverTimestamp(),
+              reopenPin: pin,
+            })
+          );
+        })
+        .catch((err) => {
+          console.warn('Firestore reopen update failed; GCS backup continues:', err);
+        });
+
+      const [, file] = await Promise.all([
+        firestoreReopen,
+        upsertCloudJsonFile(sessionCloudFileName(session.id), updated, {
+          kind: 'inspection_session',
+          inspectionDate: updated.inspectionDate,
+          outletId: updated.outletId,
+          supervisorUid: updated.supervisorUid,
+        }),
+      ]);
       await rememberCloudFileModified(file);
       notifyCloudSync(['sessions', 'manager']);
       return updated;

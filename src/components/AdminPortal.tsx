@@ -32,6 +32,7 @@ import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import {
   drainPendingAssignmentSync,
   loadWorkAssignmentsPage,
+  subscribeWorkAssignments,
 } from '../services/assignmentService';
 import {
   addCustomOutlet,
@@ -41,6 +42,7 @@ import {
   loadAdminSessionsPage,
   registerAdminWithPin,
   reopenLockedSession,
+  subscribeAdminSessionsByDate,
 } from '../services/auditService';
 import { drainPendingFactorySync } from '../services/factoryService';
 import { drainPendingManagerSync } from '../services/managerService';
@@ -227,11 +229,30 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     [adminSession, selectedDate, outletFilter]
   );
 
-  // Load sessions from Google Cloud Storage (limit 50 + pagination) + IndexedDB for selectedDate & outletFilter
+  // Live real-time listener for selectedDate & outletFilter (+ local/GCS fallback)
   useEffect(() => {
     if (!adminSession) return;
-    fetchAdminSessions(false, false);
-  }, [adminSession, cloudConnected, fetchAdminSessions]);
+    if (!cloudConnected) {
+      void fetchAdminSessions(false, false);
+      return;
+    }
+    setLoadingSessions(true);
+    let firstEmit = true;
+    const unsub = subscribeAdminSessionsByDate(
+      selectedDate,
+      (rows) => {
+        setSessionsForDate(rows);
+        if (firstEmit) {
+          firstEmit = false;
+          setLoadingSessions(false);
+        }
+      },
+      outletFilter
+    );
+    return () => {
+      unsub();
+    };
+  }, [adminSession, cloudConnected, selectedDate, outletFilter, fetchAdminSessions]);
 
   const handleManualRefreshSessions = async () => {
     if (!adminSession) return;
@@ -308,22 +329,37 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
   useEffect(() => {
     if (!adminSession) return;
-    refreshAssignments(false, false);
+    if (!cloudConnected) {
+      void refreshAssignments(false, false);
+      return;
+    }
+    setLoadingAssignments(true);
+    let firstEmit = true;
+    const unsub = subscribeWorkAssignments({ portal: 'all' }, (rows) => {
+      setAssignments(rows);
+      if (firstEmit) {
+        firstEmit = false;
+        setLoadingAssignments(false);
+      }
+    });
+    return () => {
+      unsub();
+    };
   }, [adminSession, cloudConnected, refreshAssignments]);
 
-  // Live auto-sync for Outlets Tracker and Work Assignments (on cross-tab updates, focus, online, and 15s poll)
+  // Backup sync for Outlets Tracker and Work Assignments alongside real-time Firestore listeners
   useAutoSync({
     enabled: Boolean(adminSession && cloudConnected && isOnline && adminWorkspace === 'outlet_tracker'),
     topics: ['sessions', 'manager', 'open_issues'],
-    intervalMs: 15000,
-    onSync: () => fetchAdminSessions(true, true),
+    intervalMs: 45000,
+    onSync: () => fetchAdminSessions(false, true),
   });
 
   useAutoSync({
     enabled: Boolean(adminSession && cloudConnected && isOnline),
     topics: ['assignments'],
-    intervalMs: 20000,
-    onSync: () => refreshAssignments(true, true),
+    intervalMs: 45000,
+    onSync: () => refreshAssignments(false, true),
   });
 
   const selectAdminWorkspace = (tab: AdminWorkspaceTab) => {
@@ -335,9 +371,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     });
     setAdminWorkspace(tab);
     if (tab === 'outlet_tracker') {
-      void fetchAdminSessions(true, true);
+      void fetchAdminSessions(false, true);
     } else if (tab === 'assignments') {
-      void refreshAssignments(true, true);
+      void refreshAssignments(false, true);
     }
   };
 

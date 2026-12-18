@@ -9,6 +9,7 @@ import {
 } from 'firebase/storage';
 import {
   DEFAULT_GCS_BUCKET,
+  FIREBASE_APP_CHECK_CONSOLE_URL,
   FIREBASE_STORAGE_CONSOLE_URL,
   getCloudStorageInstance,
   hasCloudStorageAccess,
@@ -105,6 +106,17 @@ function getStorageErrorCode(err: unknown): string {
 
 function formatStorageError(err: unknown, actionLabel: string): Error {
   const code = getStorageErrorCode(err);
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes('app check') ||
+    lower.includes('app-check') ||
+    code.includes('app-check')
+  ) {
+    return new Error(
+      `Firebase App Check is enforced on Cloud Storage without a configured key. Unenforce Cloud Storage in Firebase Console → App Check → APIs (${FIREBASE_APP_CHECK_CONSOLE_URL}).`
+    );
+  }
   if (code === 'storage/unauthenticated') {
     return new CloudStorageAuthError();
   }
@@ -118,8 +130,7 @@ function formatStorageError(err: unknown, actionLabel: string): Error {
       `Google Cloud Storage bucket not initialized yet. Open Firebase Console → Storage (${FIREBASE_STORAGE_CONSOLE_URL}) and click Get Started, or link your GCS bucket in Cloud Storage Settings.`
     );
   }
-  const msg = err instanceof Error ? err.message : String(err || '');
-  if (msg.includes('404') || msg.toLowerCase().includes('not found')) {
+  if (msg.includes('404') || lower.includes('not found')) {
     return new Error(
       `Google Cloud Storage bucket not found yet. Open Firebase Console → Storage (${FIREBASE_STORAGE_CONSOLE_URL}) and click Get Started.`
     );

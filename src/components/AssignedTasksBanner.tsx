@@ -10,6 +10,7 @@ import {
 import { useAutoSync } from '../hooks/useAutoSync';
 import {
   loadPortalWorkAssignments,
+  subscribeWorkAssignments,
   updateWorkAssignmentStatus,
 } from '../services/assignmentService';
 import { subscribeCloudAuth } from '../services/firebase';
@@ -74,14 +75,25 @@ export const AssignedTasksBanner: React.FC<AssignedTasksBannerProps> = ({
   );
 
   useEffect(() => {
-    refreshTasks(false, false);
-  }, [refreshTasks, cloudConnected]);
+    setLoading(true);
+    let firstEmit = true;
+    const unsub = subscribeWorkAssignments({ portal, scopeId }, (rows) => {
+      setTasks(rows);
+      if (firstEmit) {
+        firstEmit = false;
+        setLoading(false);
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [portal, scopeId, cloudConnected]);
 
   useAutoSync({
     enabled: cloudConnected,
     topics: ['assignments'],
-    intervalMs: 20000,
-    onSync: () => refreshTasks(true, true),
+    intervalMs: 45000,
+    onSync: () => refreshTasks(false, true),
   });
 
   const openTasks = useMemo(

@@ -1,4 +1,19 @@
 import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import { MANAGEMENT_PIN } from '../data/checklists';
+import {
   WorkAssignment,
   WorkAssignmentPortal,
   WorkAssignmentPriority,
@@ -18,8 +33,13 @@ import {
 } from './cloudStorageService';
 import {
   auth,
+  db,
   hasCloudStorageAccess,
   isTransientOfflineError,
+  OperationType,
+  reportFirestoreListenerError,
+  stripUndefined,
+  tsToIso,
 } from './firebase';
 import {
   deleteLocalWorkAssignment,
@@ -59,7 +79,7 @@ async function rememberCloudFileModified(file: CloudFileMeta): Promise<void> {
 }
 
 function normalizeWorkAssignment(
-  data: Partial<WorkAssignment>,
+  data: Partial<WorkAssignment> & { updatedAt?: unknown },
   fallbackId = ''
 ): WorkAssignment {
   const assignedIso = String(data.assignedAtIso || new Date().toISOString());
@@ -91,7 +111,7 @@ function normalizeWorkAssignment(
     completionNotes: data.completionNotes ? String(data.completionNotes) : undefined,
     completedByName: data.completedByName ? String(data.completedByName) : undefined,
     completedAtIso: data.completedAtIso ? String(data.completedAtIso) : undefined,
-    updatedAtIso: String(data.updatedAtIso || assignedIso),
+    updatedAtIso: tsToIso(data.updatedAt, String(data.updatedAtIso || assignedIso)),
     syncStatus: 'synced',
   };
 }
@@ -246,6 +266,165 @@ export async function loadPortalWorkAssignments(
   return items;
 }
 
+export function subscribeWorkAssignments(
+  options: {
+    portal?: 'all' | WorkAssignmentPortal;
+    scopeId?: string;
+    dateFilter?: string;
+  },
+  onUpdate: (items: WorkAssignment[]) => void
+): () => void {
+  let active = true;
+  const portal = options.portal && options.portal !== 'all' ? options.portal : undefined;
+  const scopeId = options.scopeId && options.scopeId !== 'all' ? options.scopeId : undefined;
+  const cleanDate = options.dateFilter?.trim() || '';
+  const map = new Map<string, WorkAssignment>();
+
+  const matchesFilter = (a: WorkAssignment): boolean => {
+    if (portal && a.targetPortal !== portal) return false;
+    if (
+      scopeId &&
+      a.targetScopeId !== scopeId &&
+      a.targetScopeId !== 'all_outlets' &&
+      a.targetScopeId !== 'all_factory'
+    ) {
+      return false;
+    }
+    if (
+      cleanDate &&
+      a.dueDate !== cleanDate &&
+      a.assignedAtIso.slice(0, 10) !== cleanDate
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const emit = () => {
+    if (!active) return;
+    const rows = Array.from(map.values())
+      .filter(matchesFilter)
+      .sort((a, b) => b.assignedAtIso.localeCompare(a.assignedAtIso));
+    onUpdate(rows);
+  };
+
+  loadWorkAssignmentsPage({
+    portal: portal || 'all',
+    scopeId,
+    dateFilter: cleanDate,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
+    forceRefresh: false,
+  }).then(({ items }) => {
+    if (!active) return;
+    items.forEach((a) => {
+      if (!map.has(a.id)) map.set(a.id, a);
+    });
+    emit();
+  });
+
+  let unsubFirestore: () => void = () => {};
+  if (auth.currentUser) {
+    const q = portal
+      ? query(
+          collection(db, 'work_assignments'),
+          where('targetPortal', '==', portal),
+          limit(50)
+        )
+      : query(
+          collection(db, 'work_assignments'),
+          orderBy('assignedAtIso', 'desc'),
+          limit(50)
+        );
+    unsubFirestore = onSnapshot(
+      q,
+      (snapshot) => {
+        if (!active) return;
+        for (const change of snapshot.docChanges()) {
+          const norm = normalizeWorkAssignment(
+            change.doc.data() as Partial<WorkAssignment> & { updatedAt?: unknown },
+            change.doc.id
+          );
+          if (change.type === 'removed') {
+            if (map.get(norm.id)?.syncStatus === 'synced') {
+              map.delete(norm.id);
+              void deleteLocalWorkAssignment(norm.id);
+            }
+          } else if (map.get(norm.id)?.syncStatus !== 'pending_sync') {
+            map.set(norm.id, norm);
+            void saveLocalWorkAssignment(norm);
+          }
+        }
+        emit();
+      },
+      (err) => {
+        reportFirestoreListenerError(err, OperationType.LIST, 'work_assignments');
+      }
+    );
+  }
+
+  return () => {
+    active = false;
+    unsubFirestore();
+  };
+}
+
+async function persistAssignmentToFirestore(
+  record: WorkAssignment,
+  isStatusUpdate = false
+): Promise<void> {
+  if (!navigator.onLine || !auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'work_assignments', record.id);
+    if (isStatusUpdate) {
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        await updateDoc(
+          docRef,
+          stripUndefined({
+            status: record.status,
+            completionNotes: record.completionNotes,
+            completedByName: record.completedByName,
+            completedAtIso: record.completedAtIso,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        return;
+      }
+      if (record.assignedByUid !== auth.currentUser.uid) {
+        return;
+      }
+    }
+
+    await setDoc(
+      docRef,
+      stripUndefined({
+        id: record.id,
+        targetPortal: record.targetPortal,
+        targetScopeId: record.targetScopeId,
+        targetScopeName: record.targetScopeName,
+        assignedToName: record.assignedToName,
+        assignedToDepartment: record.assignedToDepartment,
+        title: record.title,
+        instructions: record.instructions,
+        sourceContext: record.sourceContext,
+        priority: record.priority,
+        status: record.status,
+        dueDate: record.dueDate,
+        assignedByUid: auth.currentUser.uid,
+        assignedByName: record.assignedByName,
+        assignedAtIso: record.assignedAtIso,
+        completionNotes: record.completionNotes,
+        completedByName: record.completedByName,
+        completedAtIso: record.completedAtIso,
+        updatedAt: serverTimestamp(),
+        authPin: MANAGEMENT_PIN,
+      })
+    );
+  } catch (err) {
+    console.warn('Firestore work_assignments write failed; GCS backup continues:', err);
+  }
+}
+
 export async function createWorkAssignment(params: {
   targetPortal: WorkAssignmentPortal;
   targetScopeId: string;
@@ -312,14 +491,17 @@ export async function createWorkAssignment(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertCloudJsonFile(
-        assignmentCloudFileName(record.targetPortal, record.id),
-        { ...record, syncStatus: 'synced' },
-        {
-          kind: 'work_assignment',
-          targetPortal: record.targetPortal,
-        }
-      );
+      const [, file] = await Promise.all([
+        persistAssignmentToFirestore(record, false),
+        upsertCloudJsonFile(
+          assignmentCloudFileName(record.targetPortal, record.id),
+          { ...record, syncStatus: 'synced' },
+          {
+            kind: 'work_assignment',
+            targetPortal: record.targetPortal,
+          }
+        ),
+      ]);
       await rememberCloudFileModified(file);
       notifyCloudSync('assignments');
     } catch {
@@ -361,14 +543,17 @@ export async function updateWorkAssignmentStatus(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertCloudJsonFile(
-        assignmentCloudFileName(updated.targetPortal, updated.id),
-        { ...updated, syncStatus: 'synced' },
-        {
-          kind: 'work_assignment',
-          targetPortal: updated.targetPortal,
-        }
-      );
+      const [, file] = await Promise.all([
+        persistAssignmentToFirestore(updated, true),
+        upsertCloudJsonFile(
+          assignmentCloudFileName(updated.targetPortal, updated.id),
+          { ...updated, syncStatus: 'synced' },
+          {
+            kind: 'work_assignment',
+            targetPortal: updated.targetPortal,
+          }
+        ),
+      ]);
       await rememberCloudFileModified(file);
       notifyCloudSync('assignments');
     } catch {
@@ -389,12 +574,24 @@ export async function deleteWorkAssignment(assignmentId: string): Promise<void> 
   await invalidateCachePrefix('wa_');
 
   if (navigator.onLine && hasCloudStorageAccess()) {
-    if (target) {
-      await deleteCloudFileByName(assignmentCloudFileName(target.targetPortal, assignmentId));
-    } else {
-      for (const portal of ['outlet', 'factory', 'manager'] as const) {
-        await deleteCloudFileByName(assignmentCloudFileName(portal, assignmentId));
+    const deleteFirestore = deleteDoc(doc(db, 'work_assignments', assignmentId)).catch(
+      (err) => {
+        console.warn('Firestore work_assignments delete failed; GCS backup continues:', err);
       }
+    );
+
+    if (target) {
+      await Promise.all([
+        deleteFirestore,
+        deleteCloudFileByName(assignmentCloudFileName(target.targetPortal, assignmentId)),
+      ]);
+    } else {
+      await Promise.all([
+        deleteFirestore,
+        ...(['outlet', 'factory', 'manager'] as const).map((portal) =>
+          deleteCloudFileByName(assignmentCloudFileName(portal, assignmentId))
+        ),
+      ]);
     }
     notifyCloudSync('assignments');
   }
@@ -410,11 +607,14 @@ export async function drainPendingAssignmentSync(): Promise<number> {
       if (item.syncStatus !== 'pending_sync') continue;
       try {
         const clean: WorkAssignment = { ...item, syncStatus: 'synced' };
-        const file = await upsertCloudJsonFile(
-          assignmentCloudFileName(item.targetPortal, item.id),
-          clean,
-          { kind: 'work_assignment', targetPortal: item.targetPortal }
-        );
+        const [, file] = await Promise.all([
+          persistAssignmentToFirestore(clean, item.status !== 'assigned'),
+          upsertCloudJsonFile(
+            assignmentCloudFileName(item.targetPortal, item.id),
+            clean,
+            { kind: 'work_assignment', targetPortal: item.targetPortal }
+          ),
+        ]);
         await rememberCloudFileModified(file);
         await saveLocalWorkAssignment(clean);
         await invalidateCachePrefix('wa_');

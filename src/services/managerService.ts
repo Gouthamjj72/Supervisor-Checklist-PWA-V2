@@ -1,4 +1,17 @@
 import {
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
   EditHistoryEntry,
   InspectionSessionRecord,
   IssueTargetKind,
@@ -23,8 +36,13 @@ import {
 } from './cloudStorageService';
 import {
   auth,
+  db,
   hasCloudStorageAccess,
   isTransientOfflineError,
+  OperationType,
+  reportFirestoreListenerError,
+  stripUndefined,
+  tsToIso,
 } from './firebase';
 import {
   getAllLocalManagerResolutions,
@@ -103,10 +121,16 @@ function cleanPhotoEvidences(list?: PhotoEvidence[]): PhotoEvidence[] {
 }
 
 function normalizeSession(
-  data: Partial<InspectionSessionRecord>,
+  data: Partial<InspectionSessionRecord> & {
+    updatedAt?: unknown;
+    submittedAt?: unknown;
+  },
   fallbackId = ''
 ): InspectionSessionRecord {
-  const originalIso = String(data.originalSubmittedAtIso || new Date().toISOString());
+  const fallbackNow = new Date().toISOString();
+  const originalIso = String(
+    data.originalSubmittedAtIso || tsToIso(data.submittedAt, fallbackNow)
+  );
   return {
     id: String(data.id || fallbackId),
     inspectionDate: String(data.inspectionDate || ''),
@@ -118,7 +142,7 @@ function normalizeSession(
     supervisorEmail: String(data.supervisorEmail || ''),
     status: data.status === 'reopened' ? 'reopened' : 'locked',
     originalSubmittedAtIso: originalIso,
-    updatedAtIso: String(data.updatedAtIso || originalIso),
+    updatedAtIso: tsToIso(data.updatedAt, String(data.updatedAtIso || originalIso)),
     checklistItems: Array.isArray(data.checklistItems) ? data.checklistItems : [],
     appliances: Array.isArray(data.appliances) ? data.appliances : [],
     containers: Array.isArray(data.containers) ? data.containers : [],
@@ -143,10 +167,12 @@ function normalizeSession(
 }
 
 function normalizeResolution(
-  data: Partial<ManagerWorkResolution>,
+  data: Partial<ManagerWorkResolution> & { createdAt?: unknown },
   fallbackId = ''
 ): ManagerWorkResolution {
-  const resolvedIso = String(data.resolvedAtIso || new Date().toISOString());
+  const resolvedIso = String(
+    data.resolvedAtIso || tsToIso(data.createdAt, new Date().toISOString())
+  );
   return {
     id: String(data.id || fallbackId),
     outletId: String(data.outletId || ''),
@@ -169,7 +195,7 @@ function normalizeResolution(
 }
 
 function normalizeComplaint(
-  data: Partial<ShopComplaintRecord>,
+  data: Partial<ShopComplaintRecord> & { updatedAt?: unknown },
   fallbackId = ''
 ): ShopComplaintRecord {
   const createdIso = String(data.createdAtIso || new Date().toISOString());
@@ -327,6 +353,120 @@ export async function loadOutletSessionsForManager(
   return items;
 }
 
+export function subscribeOutletSessionsForManager(
+  outletId: string,
+  onUpdate: (sessions: InspectionSessionRecord[]) => void,
+  dateFilter?: string
+): () => void {
+  let active = true;
+  const cleanDate = dateFilter?.trim() || '';
+  const map = new Map<string, InspectionSessionRecord>();
+
+  const emit = () => {
+    if (!active) return;
+    const rows = Array.from(map.values())
+      .filter((s) => s.outletId === outletId && (!cleanDate || s.inspectionDate === cleanDate))
+      .sort(
+        (a, b) =>
+          b.inspectionDate.localeCompare(a.inspectionDate) ||
+          b.batchType.localeCompare(a.batchType)
+      );
+    onUpdate(rows);
+  };
+
+  loadOutletSessionsForManagerPage({
+    outletId,
+    dateFilter: cleanDate,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
+    forceRefresh: false,
+  }).then(({ items }) => {
+    if (!active) return;
+    items.forEach((s) => {
+      const curr = map.get(s.id);
+      if (!curr || curr.updatedAtIso <= s.updatedAtIso) {
+        map.set(s.id, s);
+      }
+    });
+    emit();
+  });
+
+  const unsubs: Array<() => void> = [];
+  if (auth.currentUser) {
+    if (cleanDate) {
+      for (const batch of ['morning', 'evening'] as const) {
+        const docId = `${cleanDate}__${outletId}__${batch}`;
+        unsubs.push(
+          onSnapshot(
+            doc(db, 'inspection_sessions', docId),
+            (snap) => {
+              if (!active || !snap.exists()) return;
+              const norm = normalizeSession(
+                snap.data() as Partial<InspectionSessionRecord> & {
+                  updatedAt?: unknown;
+                  submittedAt?: unknown;
+                },
+                docId
+              );
+              if (map.get(norm.id)?.syncStatus !== 'pending_sync') {
+                map.set(norm.id, norm);
+                void saveLocalSession(norm);
+                emit();
+              }
+            },
+            (err) => {
+              reportFirestoreListenerError(
+                err,
+                OperationType.GET,
+                `inspection_sessions/${docId}`
+              );
+            }
+          )
+        );
+      }
+    } else {
+      const q = query(
+        collection(db, 'inspection_sessions'),
+        where('outletId', '==', outletId),
+        limit(50)
+      );
+      unsubs.push(
+        onSnapshot(
+          q,
+          (snapshot) => {
+            if (!active) return;
+            for (const change of snapshot.docChanges()) {
+              const norm = normalizeSession(
+                change.doc.data() as Partial<InspectionSessionRecord> & {
+                  updatedAt?: unknown;
+                  submittedAt?: unknown;
+                },
+                change.doc.id
+              );
+              if (change.type === 'removed') {
+                if (map.get(norm.id)?.syncStatus === 'synced') {
+                  map.delete(norm.id);
+                }
+              } else if (map.get(norm.id)?.syncStatus !== 'pending_sync') {
+                map.set(norm.id, norm);
+                void saveLocalSession(norm);
+              }
+            }
+            emit();
+          },
+          (err) => {
+            reportFirestoreListenerError(err, OperationType.LIST, 'inspection_sessions');
+          }
+        )
+      );
+    }
+  }
+
+  return () => {
+    active = false;
+    unsubs.forEach((u) => u());
+  };
+}
+
 export async function loadManagerResolutionsPage(params: {
   outletId: string;
   dateFilter?: string;
@@ -425,6 +565,83 @@ export async function loadManagerResolutions(
   return items;
 }
 
+export function subscribeManagerResolutions(
+  outletId: string,
+  onUpdate: (items: ManagerWorkResolution[]) => void,
+  dateFilter?: string
+): () => void {
+  let active = true;
+  const cleanDate = dateFilter?.trim() || '';
+  const map = new Map<string, ManagerWorkResolution>();
+
+  const emit = () => {
+    if (!active) return;
+    const rows = Array.from(map.values())
+      .filter(
+        (r) =>
+          r.outletId === outletId &&
+          (!cleanDate ||
+            r.resolvedAtIso.slice(0, 10) === cleanDate ||
+            r.reportedDate === cleanDate)
+      )
+      .sort((a, b) => b.resolvedAtIso.localeCompare(a.resolvedAtIso));
+    onUpdate(rows);
+  };
+
+  loadManagerResolutionsPage({
+    outletId,
+    dateFilter: cleanDate,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
+    forceRefresh: false,
+  }).then(({ items }) => {
+    if (!active) return;
+    items.forEach((r) => {
+      if (!map.has(r.id)) map.set(r.id, r);
+    });
+    emit();
+  });
+
+  let unsubFirestore: () => void = () => {};
+  if (auth.currentUser) {
+    const q = query(
+      collection(db, 'manager_resolutions'),
+      where('outletId', '==', outletId),
+      limit(50)
+    );
+    unsubFirestore = onSnapshot(
+      q,
+      (snapshot) => {
+        if (!active) return;
+        for (const change of snapshot.docChanges()) {
+          const norm = normalizeResolution(
+            change.doc.data() as Partial<ManagerWorkResolution> & {
+              createdAt?: unknown;
+            },
+            change.doc.id
+          );
+          if (change.type === 'removed') {
+            if (map.get(norm.id)?.syncStatus === 'synced') {
+              map.delete(norm.id);
+            }
+          } else if (map.get(norm.id)?.syncStatus !== 'pending_sync') {
+            map.set(norm.id, norm);
+            void saveLocalManagerResolution(norm);
+          }
+        }
+        emit();
+      },
+      (err) => {
+        reportFirestoreListenerError(err, OperationType.LIST, 'manager_resolutions');
+      }
+    );
+  }
+
+  return () => {
+    active = false;
+    unsubFirestore();
+  };
+}
+
 export async function loadShopComplaintsPage(params: {
   outletId: string;
   dateFilter?: string;
@@ -516,6 +733,109 @@ export async function loadShopComplaints(
   return items;
 }
 
+export function subscribeShopComplaints(
+  outletId: string,
+  onUpdate: (items: ShopComplaintRecord[]) => void,
+  dateFilter?: string
+): () => void {
+  let active = true;
+  const cleanDate = dateFilter?.trim() || '';
+  const map = new Map<string, ShopComplaintRecord>();
+
+  const emit = () => {
+    if (!active) return;
+    const rows = Array.from(map.values())
+      .filter(
+        (c) =>
+          c.outletId === outletId &&
+          (!cleanDate || c.createdAtIso.slice(0, 10) === cleanDate)
+      )
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+    onUpdate(rows);
+  };
+
+  loadShopComplaintsPage({
+    outletId,
+    dateFilter: cleanDate,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
+    forceRefresh: false,
+  }).then(({ items }) => {
+    if (!active) return;
+    items.forEach((c) => {
+      if (!map.has(c.id)) map.set(c.id, c);
+    });
+    emit();
+  });
+
+  let unsubFirestore: () => void = () => {};
+  if (auth.currentUser) {
+    const q = query(
+      collection(db, 'shop_complaints'),
+      where('outletId', '==', outletId),
+      limit(50)
+    );
+    unsubFirestore = onSnapshot(
+      q,
+      (snapshot) => {
+        if (!active) return;
+        for (const change of snapshot.docChanges()) {
+          const norm = normalizeComplaint(
+            change.doc.data() as Partial<ShopComplaintRecord> & {
+              updatedAt?: unknown;
+            },
+            change.doc.id
+          );
+          if (change.type === 'removed') {
+            if (map.get(norm.id)?.syncStatus === 'synced') {
+              map.delete(norm.id);
+            }
+          } else if (map.get(norm.id)?.syncStatus !== 'pending_sync') {
+            map.set(norm.id, norm);
+            void saveLocalShopComplaint(norm);
+          }
+        }
+        emit();
+      },
+      (err) => {
+        reportFirestoreListenerError(err, OperationType.LIST, 'shop_complaints');
+      }
+    );
+  }
+
+  return () => {
+    active = false;
+    unsubFirestore();
+  };
+}
+
+async function persistResolutionToFirestore(res: ManagerWorkResolution): Promise<void> {
+  if (!navigator.onLine || !auth.currentUser) return;
+  try {
+    await setDoc(
+      doc(db, 'manager_resolutions', res.id),
+      stripUndefined({
+        id: res.id,
+        outletId: res.outletId,
+        outletName: res.outletName,
+        issueKind: res.issueKind,
+        issueTitle: res.issueTitle,
+        originalFailDetails: res.originalFailDetails,
+        reportedDate: res.reportedDate,
+        workDoneSummary: res.workDoneSummary,
+        managerNotes: res.managerNotes,
+        photoEvidences: res.photoEvidences,
+        managerUid: auth.currentUser.uid,
+        managerName: res.managerName,
+        managerEmail: res.managerEmail,
+        resolvedAtIso: res.resolvedAtIso,
+        createdAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    console.warn('Firestore manager_resolutions write failed; GCS backup continues:', err);
+  }
+}
+
 export async function resolveOutletIssueAsWorkDone(params: {
   outletId: string;
   outletName: string;
@@ -581,17 +901,20 @@ export async function resolveOutletIssueAsWorkDone(params: {
   await invalidateCachePrefix(`mgr_res_${outletId}_`);
   await invalidateCachePrefix('admin_mgr_res_');
 
-  // 1) Save permanent manager resolution log to Google Cloud Storage
+  // 1) Save permanent manager resolution log to Firestore + Google Cloud Storage
   if (canSyncCloud) {
     try {
-      const file = await upsertCloudJsonFile(
-        resolutionCloudFileName(outletId, resId),
-        { ...resolution, syncStatus: 'synced' },
-        {
-          kind: 'manager_resolution',
-          outletId,
-        }
-      );
+      const [, file] = await Promise.all([
+        persistResolutionToFirestore(resolution),
+        upsertCloudJsonFile(
+          resolutionCloudFileName(outletId, resId),
+          { ...resolution, syncStatus: 'synced' },
+          {
+            kind: 'manager_resolution',
+            outletId,
+          }
+        ),
+      ]);
       await rememberCloudFileModified(file);
     } catch {
       await saveLocalManagerResolution({ ...resolution, syncStatus: 'pending_sync' });
@@ -689,16 +1012,51 @@ export async function resolveOutletIssueAsWorkDone(params: {
 
     if (canSyncCloud) {
       try {
-        const file = await upsertCloudJsonFile(
-          sessionCloudFileName(session.id),
-          { ...updatedSession, syncStatus: 'synced' },
-          {
-            kind: 'inspection_session',
-            inspectionDate: updatedSession.inspectionDate,
-            outletId: updatedSession.outletId,
-            supervisorUid: updatedSession.supervisorUid,
-          }
-        );
+        const docRef = doc(db, 'inspection_sessions', session.id);
+        const firestoreUpdate = getDoc(docRef)
+          .then((snap) => {
+            if (!snap.exists()) return;
+            const existing = snap.data() as {
+              status?: string;
+              editHistory?: EditHistoryEntry[];
+            };
+            if (existing.status !== 'locked') return;
+            const existingHist = Array.isArray(existing.editHistory)
+              ? existing.editHistory
+              : [];
+            const mergedHist = [...existingHist, historyEntry].slice(-40);
+            return updateDoc(
+              docRef,
+              stripUndefined({
+                updatedAt: serverTimestamp(),
+                checklistItems: nextChecklist,
+                appliances: nextAppliances,
+                containers: nextContainers,
+                summary: nextSummary,
+                editHistory: mergedHist,
+              })
+            );
+          })
+          .catch((err) => {
+            console.warn(
+              'Firestore Action 5 session update failed; GCS backup continues:',
+              err
+            );
+          });
+
+        const [, file] = await Promise.all([
+          firestoreUpdate,
+          upsertCloudJsonFile(
+            sessionCloudFileName(session.id),
+            { ...updatedSession, syncStatus: 'synced' },
+            {
+              kind: 'inspection_session',
+              inspectionDate: updatedSession.inspectionDate,
+              outletId: updatedSession.outletId,
+              supervisorUid: updatedSession.supervisorUid,
+            }
+          ),
+        ]);
         await rememberCloudFileModified(file);
       } catch {
         const pendingCopy: InspectionSessionRecord = {
@@ -779,10 +1137,24 @@ export async function resolveOutletIssueAsWorkDone(params: {
 
   if (canSyncCloud) {
     try {
-      await upsertCloudJsonFile(openIssuesCloudFileName(outletId), nextOpen, {
-        kind: 'open_issues',
-        outletId,
-      });
+      await Promise.all([
+        setDoc(
+          doc(db, 'outlet_open_issues', outletId),
+          stripUndefined({
+            outletId,
+            updatedAt: serverTimestamp(),
+            openChecklistItems: nextOpen.openChecklistItems.slice(0, 30),
+            openAppliances: nextOpen.openAppliances.slice(0, 30),
+            openContainers: nextOpen.openContainers.slice(0, 20),
+          })
+        ).catch((err) => {
+          console.warn('Firestore open_issues update failed; GCS backup continues:', err);
+        }),
+        upsertCloudJsonFile(openIssuesCloudFileName(outletId), nextOpen, {
+          kind: 'open_issues',
+          outletId,
+        }),
+      ]);
     } catch (error) {
       if (!isCloudStorageAuthError(error) && !isTransientOfflineError(error)) {
         console.warn('Could not update open_issues on Google Cloud Storage after resolution:', error);
@@ -792,6 +1164,57 @@ export async function resolveOutletIssueAsWorkDone(params: {
   }
 
   return { resolution, updatedSessions };
+}
+
+async function persistComplaintToFirestore(
+  complaint: ShopComplaintRecord,
+  isResolveUpdate = false
+): Promise<void> {
+  if (!navigator.onLine || !auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'shop_complaints', complaint.id);
+    if (isResolveUpdate) {
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        await updateDoc(
+          docRef,
+          stripUndefined({
+            status: complaint.status,
+            workDoneNotes: complaint.workDoneNotes,
+            workDonePhotos: complaint.workDonePhotos,
+            resolvedByName: complaint.resolvedByName,
+            resolvedAtIso: complaint.resolvedAtIso,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        return;
+      }
+    }
+    await setDoc(
+      docRef,
+      stripUndefined({
+        id: complaint.id,
+        outletId: complaint.outletId,
+        outletName: complaint.outletName,
+        title: complaint.title,
+        category: complaint.category,
+        remarks: complaint.remarks,
+        photoEvidences: complaint.photoEvidences,
+        status: complaint.status,
+        createdByUid: auth.currentUser.uid,
+        createdByName: complaint.createdByName,
+        createdByEmail: complaint.createdByEmail,
+        createdAtIso: complaint.createdAtIso,
+        workDoneNotes: complaint.workDoneNotes,
+        workDonePhotos: complaint.workDonePhotos,
+        resolvedByName: complaint.resolvedByName,
+        resolvedAtIso: complaint.resolvedAtIso,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    console.warn('Firestore shop_complaints write failed; GCS backup continues:', err);
+  }
 }
 
 export async function createShopComplaint(params: {
@@ -841,14 +1264,17 @@ export async function createShopComplaint(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertCloudJsonFile(
-        complaintCloudFileName(complaint.outletId, complaint.id),
-        { ...complaint, syncStatus: 'synced' },
-        {
-          kind: 'shop_complaint',
-          outletId: complaint.outletId,
-        }
-      );
+      const [, file] = await Promise.all([
+        persistComplaintToFirestore(complaint, false),
+        upsertCloudJsonFile(
+          complaintCloudFileName(complaint.outletId, complaint.id),
+          { ...complaint, syncStatus: 'synced' },
+          {
+            kind: 'shop_complaint',
+            outletId: complaint.outletId,
+          }
+        ),
+      ]);
       await rememberCloudFileModified(file);
       notifyCloudSync('manager');
     } catch {
@@ -890,14 +1316,17 @@ export async function resolveShopComplaint(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertCloudJsonFile(
-        complaintCloudFileName(updated.outletId, updated.id),
-        { ...updated, syncStatus: 'synced' },
-        {
-          kind: 'shop_complaint',
-          outletId: updated.outletId,
-        }
-      );
+      const [, file] = await Promise.all([
+        persistComplaintToFirestore(updated, true),
+        upsertCloudJsonFile(
+          complaintCloudFileName(updated.outletId, updated.id),
+          { ...updated, syncStatus: 'synced' },
+          {
+            kind: 'shop_complaint',
+            outletId: updated.outletId,
+          }
+        ),
+      ]);
       await rememberCloudFileModified(file);
       notifyCloudSync('manager');
     } catch {
@@ -1234,6 +1663,278 @@ export async function loadAllShopComplaintsForAdmin(options?: {
   return items;
 }
 
+export function subscribeAllOpenIssuesForAdmin(
+  onUpdate: (items: OutletOpenIssues[]) => void,
+  outletId?: string
+): () => void {
+  let active = true;
+  const cleanOutlet = outletId && outletId !== 'all' ? outletId : '';
+  const map = new Map<string, OutletOpenIssues>();
+
+  const emit = () => {
+    if (!active) return;
+    const rows = Array.from(map.values()).filter(
+      (i) => !cleanOutlet || i.outletId === cleanOutlet
+    );
+    onUpdate(rows);
+  };
+
+  loadAllOpenIssuesForAdminPage({
+    outletId: cleanOutlet || undefined,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
+    forceRefresh: false,
+  }).then(({ items }) => {
+    if (!active) return;
+    items.forEach((it) => {
+      if (!map.has(it.outletId)) map.set(it.outletId, it);
+    });
+    emit();
+  });
+
+  let unsubFirestore: () => void = () => {};
+  if (auth.currentUser) {
+    if (cleanOutlet) {
+      unsubFirestore = onSnapshot(
+        doc(db, 'outlet_open_issues', cleanOutlet),
+        (snap) => {
+          if (!active || !snap.exists()) return;
+          const raw = snap.data() as Partial<OutletOpenIssues> & { updatedAt?: unknown };
+          const parsed: OutletOpenIssues = {
+            outletId: String(raw.outletId || cleanOutlet),
+            updatedAtIso: tsToIso(raw.updatedAt, new Date().toISOString()),
+            openChecklistItems: Array.isArray(raw.openChecklistItems)
+              ? raw.openChecklistItems
+              : [],
+            openAppliances: Array.isArray(raw.openAppliances)
+              ? raw.openAppliances
+              : [],
+            openContainers: Array.isArray(raw.openContainers)
+              ? raw.openContainers
+              : [],
+          };
+          map.set(parsed.outletId, parsed);
+          void saveCachedOpenIssues(parsed);
+          emit();
+        },
+        (err) => {
+          reportFirestoreListenerError(
+            err,
+            OperationType.GET,
+            `outlet_open_issues/${cleanOutlet}`
+          );
+        }
+      );
+    } else {
+      const q = query(
+        collection(db, 'outlet_open_issues'),
+        where('outletId', '!=', ''),
+        limit(50)
+      );
+      unsubFirestore = onSnapshot(
+        q,
+        (snapshot) => {
+          if (!active) return;
+          for (const change of snapshot.docChanges()) {
+            const raw = change.doc.data() as Partial<OutletOpenIssues> & {
+              updatedAt?: unknown;
+            };
+            const parsed: OutletOpenIssues = {
+              outletId: String(raw.outletId || change.doc.id),
+              updatedAtIso: tsToIso(raw.updatedAt, new Date().toISOString()),
+              openChecklistItems: Array.isArray(raw.openChecklistItems)
+                ? raw.openChecklistItems
+                : [],
+              openAppliances: Array.isArray(raw.openAppliances)
+                ? raw.openAppliances
+                : [],
+              openContainers: Array.isArray(raw.openContainers)
+                ? raw.openContainers
+                : [],
+            };
+            if (change.type === 'removed') {
+              map.delete(parsed.outletId);
+            } else {
+              map.set(parsed.outletId, parsed);
+              void saveCachedOpenIssues(parsed);
+            }
+          }
+          emit();
+        },
+        (err) => {
+          reportFirestoreListenerError(err, OperationType.LIST, 'outlet_open_issues');
+        }
+      );
+    }
+  }
+
+  return () => {
+    active = false;
+    unsubFirestore();
+  };
+}
+
+export function subscribeAllManagerResolutionsForAdmin(
+  onUpdate: (items: ManagerWorkResolution[]) => void,
+  options?: { outletId?: string; dateFilter?: string }
+): () => void {
+  let active = true;
+  const cleanOutlet =
+    options?.outletId && options.outletId !== 'all' ? options.outletId : '';
+  const cleanDate = options?.dateFilter?.trim() || '';
+  const map = new Map<string, ManagerWorkResolution>();
+
+  const emit = () => {
+    if (!active) return;
+    const rows = Array.from(map.values())
+      .filter(
+        (r) =>
+          (!cleanOutlet || r.outletId === cleanOutlet) &&
+          (!cleanDate ||
+            r.resolvedAtIso.slice(0, 10) === cleanDate ||
+            r.reportedDate === cleanDate)
+      )
+      .sort((a, b) => b.resolvedAtIso.localeCompare(a.resolvedAtIso));
+    onUpdate(rows);
+  };
+
+  loadAllManagerResolutionsForAdminPage({
+    outletId: cleanOutlet || undefined,
+    dateFilter: cleanDate,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
+    forceRefresh: false,
+  }).then(({ items }) => {
+    if (!active) return;
+    items.forEach((r) => {
+      if (!map.has(r.id)) map.set(r.id, r);
+    });
+    emit();
+  });
+
+  let unsubFirestore: () => void = () => {};
+  if (auth.currentUser) {
+    const q = cleanOutlet
+      ? query(
+          collection(db, 'manager_resolutions'),
+          where('outletId', '==', cleanOutlet),
+          limit(50)
+        )
+      : query(
+          collection(db, 'manager_resolutions'),
+          orderBy('resolvedAtIso', 'desc'),
+          limit(50)
+        );
+    unsubFirestore = onSnapshot(
+      q,
+      (snapshot) => {
+        if (!active) return;
+        for (const change of snapshot.docChanges()) {
+          const norm = normalizeResolution(
+            change.doc.data() as Partial<ManagerWorkResolution> & {
+              createdAt?: unknown;
+            },
+            change.doc.id
+          );
+          if (change.type === 'removed') {
+            if (map.get(norm.id)?.syncStatus === 'synced') map.delete(norm.id);
+          } else if (map.get(norm.id)?.syncStatus !== 'pending_sync') {
+            map.set(norm.id, norm);
+            void saveLocalManagerResolution(norm);
+          }
+        }
+        emit();
+      },
+      (err) => {
+        reportFirestoreListenerError(err, OperationType.LIST, 'manager_resolutions');
+      }
+    );
+  }
+
+  return () => {
+    active = false;
+    unsubFirestore();
+  };
+}
+
+export function subscribeAllShopComplaintsForAdmin(
+  onUpdate: (items: ShopComplaintRecord[]) => void,
+  options?: { outletId?: string; dateFilter?: string }
+): () => void {
+  let active = true;
+  const cleanOutlet =
+    options?.outletId && options.outletId !== 'all' ? options.outletId : '';
+  const cleanDate = options?.dateFilter?.trim() || '';
+  const map = new Map<string, ShopComplaintRecord>();
+
+  const emit = () => {
+    if (!active) return;
+    const rows = Array.from(map.values())
+      .filter(
+        (c) =>
+          (!cleanOutlet || c.outletId === cleanOutlet) &&
+          (!cleanDate || c.createdAtIso.slice(0, 10) === cleanDate)
+      )
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+    onUpdate(rows);
+  };
+
+  loadAllShopComplaintsForAdminPage({
+    outletId: cleanOutlet || undefined,
+    dateFilter: cleanDate,
+    pageSize: DEFAULT_CLOUD_PAGE_SIZE,
+    forceRefresh: false,
+  }).then(({ items }) => {
+    if (!active) return;
+    items.forEach((c) => {
+      if (!map.has(c.id)) map.set(c.id, c);
+    });
+    emit();
+  });
+
+  let unsubFirestore: () => void = () => {};
+  if (auth.currentUser) {
+    const q = cleanOutlet
+      ? query(
+          collection(db, 'shop_complaints'),
+          where('outletId', '==', cleanOutlet),
+          limit(50)
+        )
+      : query(
+          collection(db, 'shop_complaints'),
+          orderBy('createdAtIso', 'desc'),
+          limit(50)
+        );
+    unsubFirestore = onSnapshot(
+      q,
+      (snapshot) => {
+        if (!active) return;
+        for (const change of snapshot.docChanges()) {
+          const norm = normalizeComplaint(
+            change.doc.data() as Partial<ShopComplaintRecord> & {
+              updatedAt?: unknown;
+            },
+            change.doc.id
+          );
+          if (change.type === 'removed') {
+            if (map.get(norm.id)?.syncStatus === 'synced') map.delete(norm.id);
+          } else if (map.get(norm.id)?.syncStatus !== 'pending_sync') {
+            map.set(norm.id, norm);
+            void saveLocalShopComplaint(norm);
+          }
+        }
+        emit();
+      },
+      (err) => {
+        reportFirestoreListenerError(err, OperationType.LIST, 'shop_complaints');
+      }
+    );
+  }
+
+  return () => {
+    active = false;
+    unsubFirestore();
+  };
+}
+
 export async function drainPendingManagerSync(): Promise<number> {
   if (!navigator.onLine || !hasCloudStorageAccess()) return 0;
   let synced = 0;
@@ -1244,11 +1945,14 @@ export async function drainPendingManagerSync(): Promise<number> {
       if (res.syncStatus !== 'pending_sync') continue;
       try {
         const clean: ManagerWorkResolution = { ...res, syncStatus: 'synced' };
-        const file = await upsertCloudJsonFile(
-          resolutionCloudFileName(res.outletId, res.id),
-          clean,
-          { kind: 'manager_resolution', outletId: res.outletId }
-        );
+        const [, file] = await Promise.all([
+          persistResolutionToFirestore(clean),
+          upsertCloudJsonFile(
+            resolutionCloudFileName(res.outletId, res.id),
+            clean,
+            { kind: 'manager_resolution', outletId: res.outletId }
+          ),
+        ]);
         await rememberCloudFileModified(file);
         await saveLocalManagerResolution(clean);
         await invalidateCachePrefix(`mgr_res_${res.outletId}_`);
@@ -1264,11 +1968,14 @@ export async function drainPendingManagerSync(): Promise<number> {
       if (cmp.syncStatus !== 'pending_sync') continue;
       try {
         const clean: ShopComplaintRecord = { ...cmp, syncStatus: 'synced' };
-        const file = await upsertCloudJsonFile(
-          complaintCloudFileName(cmp.outletId, cmp.id),
-          clean,
-          { kind: 'shop_complaint', outletId: cmp.outletId }
-        );
+        const [, file] = await Promise.all([
+          persistComplaintToFirestore(clean, clean.status === 'work_done'),
+          upsertCloudJsonFile(
+            complaintCloudFileName(cmp.outletId, cmp.id),
+            clean,
+            { kind: 'shop_complaint', outletId: cmp.outletId }
+          ),
+        ]);
         await rememberCloudFileModified(file);
         await saveLocalShopComplaint(clean);
         await invalidateCachePrefix(`mgr_cmp_${cmp.outletId}_`);

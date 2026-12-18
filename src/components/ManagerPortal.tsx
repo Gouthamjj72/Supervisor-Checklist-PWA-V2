@@ -33,6 +33,9 @@ import {
   loadShopComplaintsPage,
   resolveOutletIssueAsWorkDone,
   resolveShopComplaint,
+  subscribeManagerResolutions,
+  subscribeOutletSessionsForManager,
+  subscribeShopComplaints,
 } from '../services/managerService';
 import {
   InspectionSessionRecord,
@@ -263,21 +266,73 @@ export const ManagerPortal: React.FC<ManagerPortalProps> = ({
     [selectedOutlet?.id, dateFilter, embeddedInAdmin, managerSession]
   );
 
+  // Subscribe in real time to outlet sessions, resolutions, and shop complaints
+  useEffect(() => {
+    if (!selectedOutlet?.id || (!embeddedInAdmin && !managerSession)) {
+      return;
+    }
+    setLoading(true);
+    let pendingInitial = 3;
+    const doneOne = () => {
+      pendingInitial = Math.max(0, pendingInitial - 1);
+      if (pendingInitial === 0) setLoading(false);
+    };
+    let sInit = false;
+    let rInit = false;
+    let cInit = false;
+
+    const unsubSessions = subscribeOutletSessionsForManager(
+      selectedOutlet.id,
+      (rows) => {
+        setSessions(rows);
+        if (!sInit) {
+          sInit = true;
+          doneOne();
+        }
+      },
+      dateFilter
+    );
+    const unsubRes = subscribeManagerResolutions(
+      selectedOutlet.id,
+      (rows) => {
+        setResolutions(rows);
+        if (!rInit) {
+          rInit = true;
+          doneOne();
+        }
+      },
+      dateFilter
+    );
+    const unsubCmp = subscribeShopComplaints(
+      selectedOutlet.id,
+      (rows) => {
+        setComplaints(rows);
+        if (!cInit) {
+          cInit = true;
+          doneOne();
+        }
+      },
+      dateFilter
+    );
+
+    return () => {
+      unsubSessions();
+      unsubRes();
+      unsubCmp();
+    };
+  }, [selectedOutlet?.id, dateFilter, embeddedInAdmin, managerSession, cloudConnected]);
+
   useAutoSync({
     enabled: Boolean(
       selectedOutlet?.id && (embeddedInAdmin || managerSession) && cloudConnected
     ),
     topics: ['manager', 'open_issues', 'sessions'],
-    intervalMs: 15000,
+    intervalMs: 45000,
     onSync: async () => {
       await drainPendingManagerSync();
-      await refreshOutletWorkspace(true, true);
+      await refreshOutletWorkspace(false, true);
     },
   });
-
-  useEffect(() => {
-    refreshOutletWorkspace(false);
-  }, [refreshOutletWorkspace, cloudConnected]);
 
   const handleLoadMoreResolutions = async () => {
     if (!selectedOutlet?.id || !resolutionsNextToken || loadingMoreResolutions) return;

@@ -1,3 +1,16 @@
+import {
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import { FACTORY_DEPARTMENTS } from '../data/factoryChecklists';
 import {
   FactoryAuditTrailEntry,
@@ -23,8 +36,13 @@ import {
 } from './cloudStorageService';
 import {
   auth,
+  db,
   hasCloudStorageAccess,
   isTransientOfflineError,
+  OperationType,
+  reportFirestoreListenerError,
+  stripUndefined,
+  tsToIso,
 } from './firebase';
 import {
   deleteFactoryDraft,
@@ -139,7 +157,7 @@ function cleanDepartmentItems(
 }
 
 function normalizeDeptSubmission(
-  data: Partial<FactoryDepartmentSubmission>,
+  data: Partial<FactoryDepartmentSubmission> & { updatedAt?: unknown },
   fallbackId = ''
 ): FactoryDepartmentSubmission {
   const submittedIso = String(data.submittedAtIso || new Date().toISOString());
@@ -154,7 +172,7 @@ function normalizeDeptSubmission(
     employeeEmail: String(data.employeeEmail || ''),
     employeeRole: (data.employeeRole as FactoryUserRole) || 'department_staff',
     submittedAtIso: submittedIso,
-    updatedAtIso: String(data.updatedAtIso || submittedIso),
+    updatedAtIso: tsToIso(data.updatedAt, String(data.updatedAtIso || submittedIso)),
     items: Array.isArray(data.items)
       ? (data.items as FactoryChecklistItemEntry[])
       : [],
@@ -166,10 +184,13 @@ function normalizeDeptSubmission(
 }
 
 function normalizeFinalAudit(
-  data: Partial<FactoryFinalAuditRecord>,
+  data: Partial<FactoryFinalAuditRecord> & { updatedAt?: unknown },
   fallbackDate = ''
 ): FactoryFinalAuditRecord {
-  const verifiedIso = String(data.finalVerifiedAtIso || new Date().toISOString());
+  const verifiedIso = tsToIso(
+    data.updatedAt,
+    String(data.finalVerifiedAtIso || new Date().toISOString())
+  );
   return {
     id: String(data.id || data.auditDate || fallbackDate),
     auditDate: String(data.auditDate || data.id || fallbackDate),
@@ -184,7 +205,7 @@ function normalizeFinalAudit(
     auditManagerEmail: String(data.auditManagerEmail || ''),
     selfiePhoto: String(data.selfiePhoto || ''),
     selfieCapturedAtIso: String(data.selfieCapturedAtIso || ''),
-    finalVerifiedAtIso: verifiedIso,
+    finalVerifiedAtIso: String(data.finalVerifiedAtIso || verifiedIso),
     auditTrail: Array.isArray(data.auditTrail)
       ? (data.auditTrail as FactoryAuditTrailEntry[])
       : [],
@@ -299,6 +320,111 @@ export async function loadFactoryDayData(
   return {
     submissions: map as Record<FactoryDepartmentId, FactoryDepartmentSubmission | undefined>,
     finalAudit,
+  };
+}
+
+export function subscribeFactoryDayData(
+  auditDate: string,
+  onUpdate: (data: {
+    submissions: Record<FactoryDepartmentId, FactoryDepartmentSubmission | undefined>;
+    finalAudit: FactoryFinalAuditRecord | null;
+  }) => void
+): () => void {
+  let active = true;
+  let currentSubs: Partial<Record<FactoryDepartmentId, FactoryDepartmentSubmission>> = {};
+  let currentFinal: FactoryFinalAuditRecord | null = null;
+
+  const emit = () => {
+    if (!active) return;
+    onUpdate({
+      submissions: { ...currentSubs } as Record<
+        FactoryDepartmentId,
+        FactoryDepartmentSubmission | undefined
+      >,
+      finalAudit: currentFinal,
+    });
+  };
+
+  loadFactoryDayData(auditDate, { forceRefresh: false }).then((initial) => {
+    if (!active) return;
+    currentSubs = { ...currentSubs, ...initial.submissions };
+    if (!currentFinal && initial.finalAudit) {
+      currentFinal = initial.finalAudit;
+    }
+    emit();
+  });
+
+  const unsubs: Array<() => void> = [];
+  if (auth.currentUser) {
+    const subsQ = query(
+      collection(db, 'factory_department_submissions'),
+      where('auditDate', '==', auditDate),
+      limit(50)
+    );
+    unsubs.push(
+      onSnapshot(
+        subsQ,
+        (snapshot) => {
+          if (!active) return;
+          for (const change of snapshot.docChanges()) {
+            const parsed = normalizeDeptSubmission(
+              change.doc.data() as Partial<FactoryDepartmentSubmission> & {
+                updatedAt?: unknown;
+              },
+              change.doc.id
+            );
+            if (change.type === 'removed') {
+              if (currentSubs[parsed.departmentId]?.syncStatus === 'synced') {
+                delete currentSubs[parsed.departmentId];
+              }
+            } else {
+              const existing = currentSubs[parsed.departmentId];
+              if (existing?.syncStatus !== 'pending_sync') {
+                currentSubs[parsed.departmentId] = parsed;
+                void saveLocalFactorySubmission(parsed);
+              }
+            }
+          }
+          emit();
+        },
+        (err) => {
+          reportFirestoreListenerError(
+            err,
+            OperationType.LIST,
+            'factory_department_submissions'
+          );
+        }
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'factory_audits', auditDate),
+        (snap) => {
+          if (!active || !snap.exists()) return;
+          if (currentFinal?.syncStatus === 'pending_sync') return;
+          const parsed = normalizeFinalAudit(
+            snap.data() as Partial<FactoryFinalAuditRecord> & { updatedAt?: unknown },
+            auditDate
+          );
+          currentFinal = parsed;
+          void saveLocalFactoryAudit(parsed);
+          emit();
+        },
+        (err) => {
+          reportFirestoreListenerError(
+            err,
+            OperationType.GET,
+            `factory_audits/${auditDate}`
+          );
+        }
+      )
+    );
+  }
+
+  return () => {
+    active = false;
+    unsubs.forEach((u) => u());
   };
 }
 
@@ -417,6 +543,149 @@ export async function listFactoryAuditHistory(
   return items;
 }
 
+export function subscribeFactoryAuditHistory(
+  onUpdate: (items: FactoryFinalAuditRecord[]) => void,
+  dateFilter?: string
+): () => void {
+  let active = true;
+  const cleanDate = dateFilter?.trim() || '';
+  const historyMap = new Map<string, FactoryFinalAuditRecord>();
+
+  const emit = () => {
+    if (!active) return;
+    const rows = Array.from(historyMap.values())
+      .filter((r) => !cleanDate || r.auditDate === cleanDate)
+      .sort((a, b) => b.auditDate.localeCompare(a.auditDate));
+    onUpdate(rows);
+  };
+
+  listFactoryAuditHistoryPage({
+    dateFilter: cleanDate,
+    pageSize: 30,
+    forceRefresh: false,
+  }).then(({ items }) => {
+    if (!active) return;
+    items.forEach((r) => {
+      if (!historyMap.has(r.auditDate)) {
+        historyMap.set(r.auditDate, r);
+      }
+    });
+    emit();
+  });
+
+  let unsubFirestore: () => void = () => {};
+  if (auth.currentUser) {
+    if (cleanDate) {
+      unsubFirestore = onSnapshot(
+        doc(db, 'factory_audits', cleanDate),
+        (snap) => {
+          if (!active || !snap.exists()) return;
+          const norm = normalizeFinalAudit(
+            snap.data() as Partial<FactoryFinalAuditRecord> & { updatedAt?: unknown },
+            cleanDate
+          );
+          if (historyMap.get(norm.auditDate)?.syncStatus !== 'pending_sync') {
+            historyMap.set(norm.auditDate, norm);
+            void saveLocalFactoryAudit(norm);
+            emit();
+          }
+        },
+        (err) => {
+          reportFirestoreListenerError(
+            err,
+            OperationType.GET,
+            `factory_audits/${cleanDate}`
+          );
+        }
+      );
+    } else {
+      const histQ = query(
+        collection(db, 'factory_audits'),
+        orderBy('auditDate', 'desc'),
+        limit(30)
+      );
+      unsubFirestore = onSnapshot(
+        histQ,
+        (snapshot) => {
+          if (!active) return;
+          for (const change of snapshot.docChanges()) {
+            const norm = normalizeFinalAudit(
+              change.doc.data() as Partial<FactoryFinalAuditRecord> & {
+                updatedAt?: unknown;
+              },
+              change.doc.id
+            );
+            if (change.type === 'removed') {
+              if (historyMap.get(norm.auditDate)?.syncStatus === 'synced') {
+                historyMap.delete(norm.auditDate);
+              }
+            } else if (historyMap.get(norm.auditDate)?.syncStatus !== 'pending_sync') {
+              historyMap.set(norm.auditDate, norm);
+              void saveLocalFactoryAudit(norm);
+            }
+          }
+          emit();
+        },
+        (err) => {
+          reportFirestoreListenerError(err, OperationType.LIST, 'factory_audits');
+        }
+      );
+    }
+  }
+
+  return () => {
+    active = false;
+    unsubFirestore();
+  };
+}
+
+async function persistFactoryDeptToFirestore(
+  sub: FactoryDepartmentSubmission,
+  latestTrailEntry: FactoryAuditTrailEntry
+): Promise<void> {
+  if (!navigator.onLine || !auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'factory_department_submissions', sub.id);
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) {
+      await setDoc(
+        docRef,
+        stripUndefined({
+          id: sub.id,
+          auditDate: sub.auditDate,
+          departmentId: sub.departmentId,
+          departmentName: sub.departmentName,
+          status: 'submitted',
+          employeeUid: auth.currentUser.uid,
+          employeeName: sub.employeeName,
+          employeeEmail: sub.employeeEmail,
+          employeeRole: sub.employeeRole,
+          submittedAtIso: sub.submittedAtIso,
+          updatedAt: serverTimestamp(),
+          items: sub.items,
+          auditTrail: sub.auditTrail.slice(-60),
+        })
+      );
+      return;
+    }
+
+    const existingTrail = (snap.data() as { auditTrail?: FactoryAuditTrailEntry[] })
+      .auditTrail;
+    const baseTrail = Array.isArray(existingTrail) ? existingTrail : [];
+    const nextTrail = [...baseTrail, latestTrailEntry].slice(-60);
+    await updateDoc(
+      docRef,
+      stripUndefined({
+        items: sub.items,
+        auditTrail: nextTrail,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    console.warn('Firestore factory_department_submissions write failed; GCS backup continues:', err);
+  }
+}
+
 export async function submitFactoryDepartment(params: {
   auditDate: string;
   departmentId: FactoryDepartmentId;
@@ -490,15 +759,18 @@ export async function submitFactoryDepartment(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertCloudJsonFile(
-        factorySubCloudFileName(docId),
-        { ...nextSubmission, syncStatus: 'synced' },
-        {
-          kind: 'factory_department_submission',
-          auditDate,
-          departmentId,
-        }
-      );
+      const [, file] = await Promise.all([
+        persistFactoryDeptToFirestore(nextSubmission, trailEntry),
+        upsertCloudJsonFile(
+          factorySubCloudFileName(docId),
+          { ...nextSubmission, syncStatus: 'synced' },
+          {
+            kind: 'factory_department_submission',
+            auditDate,
+            departmentId,
+          }
+        ),
+      ]);
       await rememberCloudFileModified(file);
       await saveLocalFactorySubmission({ ...nextSubmission, syncStatus: 'synced' });
       notifyCloudSync('factory');
@@ -565,15 +837,18 @@ export async function verifyDepartmentCorrectiveAction(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertCloudJsonFile(
-        factorySubCloudFileName(submission.id),
-        { ...updated, syncStatus: 'synced' },
-        {
-          kind: 'factory_department_submission',
-          auditDate: updated.auditDate,
-          departmentId: updated.departmentId,
-        }
-      );
+      const [, file] = await Promise.all([
+        persistFactoryDeptToFirestore(updated, trailEntry),
+        upsertCloudJsonFile(
+          factorySubCloudFileName(submission.id),
+          { ...updated, syncStatus: 'synced' },
+          {
+            kind: 'factory_department_submission',
+            auditDate: updated.auditDate,
+            departmentId: updated.departmentId,
+          }
+        ),
+      ]);
       await rememberCloudFileModified(file);
       notifyCloudSync('factory');
     } catch {
@@ -642,6 +917,59 @@ export function evaluateCriticalFailures(
     criticalFailedItems,
     unverifiedFailedItems,
   };
+}
+
+async function persistFinalAuditToFirestore(
+  record: FactoryFinalAuditRecord,
+  latestTrailEntry: FactoryAuditTrailEntry
+): Promise<void> {
+  if (!navigator.onLine || !auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'factory_audits', record.auditDate);
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) {
+      await setDoc(
+        docRef,
+        stripUndefined({
+          id: record.id,
+          auditDate: record.auditDate,
+          finalSubmitted: true,
+          auditResult: record.auditResult,
+          finalAuditRemarks: record.finalAuditRemarks,
+          physicalVerificationConfirmed: true,
+          correctiveActionsVerified: record.correctiveActionsVerified,
+          criticalSafetyEscalated: record.criticalSafetyEscalated,
+          auditManagerUid: auth.currentUser.uid,
+          auditManagerName: record.auditManagerName,
+          auditManagerEmail: record.auditManagerEmail,
+          selfiePhoto: record.selfiePhoto,
+          selfieCapturedAtIso: record.selfieCapturedAtIso,
+          finalVerifiedAtIso: record.finalVerifiedAtIso,
+          updatedAt: serverTimestamp(),
+          auditTrail: record.auditTrail.slice(-40),
+        })
+      );
+      return;
+    }
+
+    const existingTrail = (snap.data() as { auditTrail?: FactoryAuditTrailEntry[] })
+      .auditTrail;
+    const baseTrail = Array.isArray(existingTrail) ? existingTrail : [];
+    const nextTrail = [...baseTrail, latestTrailEntry].slice(-40);
+    await updateDoc(
+      docRef,
+      stripUndefined({
+        auditResult: record.auditResult,
+        finalAuditRemarks: record.finalAuditRemarks,
+        correctiveActionsVerified: record.correctiveActionsVerified,
+        criticalSafetyEscalated: record.criticalSafetyEscalated,
+        auditTrail: nextTrail,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    console.warn('Firestore factory_audits write failed; GCS backup continues:', err);
+  }
 }
 
 export async function submitFactoryFinalAudit(params: {
@@ -738,14 +1066,17 @@ export async function submitFactoryFinalAudit(params: {
 
   if (canSyncCloud) {
     try {
-      const file = await upsertCloudJsonFile(
-        factoryAuditCloudFileName(auditDate),
-        { ...record, syncStatus: 'synced' },
-        {
-          kind: 'factory_final_audit',
-          auditDate,
-        }
-      );
+      const [, file] = await Promise.all([
+        persistFinalAuditToFirestore(record, trailEntry),
+        upsertCloudJsonFile(
+          factoryAuditCloudFileName(auditDate),
+          { ...record, syncStatus: 'synced' },
+          {
+            kind: 'factory_final_audit',
+            auditDate,
+          }
+        ),
+      ]);
       await rememberCloudFileModified(file);
       await saveLocalFactoryAudit({ ...record, syncStatus: 'synced' });
       notifyCloudSync('factory');
@@ -769,11 +1100,24 @@ export async function drainPendingFactorySync(): Promise<number> {
       if (sub.syncStatus !== 'pending_sync') continue;
       try {
         const clean: FactoryDepartmentSubmission = { ...sub, syncStatus: 'synced' };
-        const file = await upsertCloudJsonFile(factorySubCloudFileName(sub.id), clean, {
-          kind: 'factory_department_submission',
-          auditDate: sub.auditDate,
-          departmentId: sub.departmentId,
-        });
+        const lastTrail =
+          clean.auditTrail[clean.auditTrail.length - 1] || {
+            timestampIso: clean.updatedAtIso,
+            actorUid: clean.employeeUid,
+            actorName: clean.employeeName,
+            actorEmail: clean.employeeEmail,
+            actorRole: clean.employeeRole,
+            action: 'Department Checklist Synced',
+            details: clean.departmentName,
+          };
+        const [, file] = await Promise.all([
+          persistFactoryDeptToFirestore(clean, lastTrail),
+          upsertCloudJsonFile(factorySubCloudFileName(sub.id), clean, {
+            kind: 'factory_department_submission',
+            auditDate: sub.auditDate,
+            departmentId: sub.departmentId,
+          }),
+        ]);
         await rememberCloudFileModified(file);
         await saveLocalFactorySubmission(clean);
         await invalidateCacheKey(`factory_day_${sub.auditDate}_at`);
@@ -788,14 +1132,23 @@ export async function drainPendingFactorySync(): Promise<number> {
       if (audit.syncStatus !== 'pending_sync') continue;
       try {
         const clean: FactoryFinalAuditRecord = { ...audit, syncStatus: 'synced' };
-        const file = await upsertCloudJsonFile(
-          factoryAuditCloudFileName(audit.auditDate),
-          clean,
-          {
+        const lastTrail =
+          clean.auditTrail[clean.auditTrail.length - 1] || {
+            timestampIso: clean.finalVerifiedAtIso,
+            actorUid: clean.auditManagerUid,
+            actorName: clean.auditManagerName,
+            actorEmail: clean.auditManagerEmail,
+            actorRole: 'audit_manager',
+            action: `Final Audit Synced -> ${clean.auditResult}`,
+            details: clean.finalAuditRemarks.slice(0, 120),
+          };
+        const [, file] = await Promise.all([
+          persistFinalAuditToFirestore(clean, lastTrail),
+          upsertCloudJsonFile(factoryAuditCloudFileName(audit.auditDate), clean, {
             kind: 'factory_final_audit',
             auditDate: audit.auditDate,
-          }
-        );
+          }),
+        ]);
         await rememberCloudFileModified(file);
         await saveLocalFactoryAudit(clean);
         await invalidateCacheKey(`factory_day_${audit.auditDate}_at`);

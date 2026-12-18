@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   AlertTriangle,
@@ -34,6 +34,7 @@ import {
   loadFactoryDayData,
   submitFactoryDepartment,
   submitFactoryFinalAudit,
+  subscribeFactoryDayData,
   validateDepartmentChecklist,
   verifyDepartmentCorrectiveAction,
 } from '../services/factoryService';
@@ -131,6 +132,8 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     tone?: 'primary' | 'danger' | 'amber' | 'emerald';
     run: () => Promise<void>;
   } | null>(null);
+  const dirtyDeptsRef = useRef<Set<FactoryDepartmentId>>(new Set());
+  const finalFormDirtyRef = useRef(false);
 
   useEffect(() => {
     return subscribeCloudAuth(setCloudConnected);
@@ -171,17 +174,15 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     setTimeout(() => setToastMsg(''), 3500);
   };
 
-  const refreshData = useCallback(
-    async (forceRefresh = false, silent = false) => {
-      if (!embeddedInAdmin && !factorySession) return;
-      if (!silent) setLoading(true);
-      if (!silent) setErrorMsg('');
-      try {
-        const { submissions: loadedSubs, finalAudit: loadedFinal } =
-          await loadFactoryDayData(auditDate, { forceRefresh });
-        setSubmissions(loadedSubs);
-        setFinalAudit(loadedFinal);
+  const applyDayData = useCallback(
+    async (
+      loadedSubs: Record<FactoryDepartmentId, FactoryDepartmentSubmission | undefined>,
+      loadedFinal: FactoryFinalAuditRecord | null
+    ) => {
+      setSubmissions(loadedSubs);
+      setFinalAudit(loadedFinal);
 
+      if (loadedFinal?.finalSubmitted || !finalFormDirtyRef.current) {
         if (loadedFinal) {
           setFinalResult(
             loadedFinal.auditResult === 'PENDING'
@@ -199,20 +200,35 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
           setSelfiePhoto('');
           setSelfieCapturedAtIso('');
         }
+      }
 
-        const drafts: Partial<Record<FactoryDepartmentId, FactoryChecklistItemEntry[]>> = {};
-        for (const dept of FACTORY_DEPARTMENTS) {
-          const sub = loadedSubs[dept.id];
-          if (sub) {
-            drafts[dept.id] = sub.items;
-          } else {
-            const savedDraft = await getFactoryDraft(`${auditDate}__${dept.id}`);
-            drafts[dept.id] =
-              savedDraft?.items ||
-              buildEmptyDepartmentItems(dept.id, actorUid, actorName);
-          }
+      const hydratedDepts: Partial<Record<FactoryDepartmentId, FactoryChecklistItemEntry[]>> = {};
+      for (const dept of FACTORY_DEPARTMENTS) {
+        if (dirtyDeptsRef.current.has(dept.id)) continue;
+        const sub = loadedSubs[dept.id];
+        if (sub) {
+          hydratedDepts[dept.id] = sub.items;
+        } else {
+          const savedDraft = await getFactoryDraft(`${auditDate}__${dept.id}`);
+          hydratedDepts[dept.id] =
+            savedDraft?.items ||
+            buildEmptyDepartmentItems(dept.id, actorUid, actorName);
         }
-        setDraftItemsByDept(drafts);
+      }
+      setDraftItemsByDept((prev) => ({ ...prev, ...hydratedDepts }));
+    },
+    [auditDate, actorUid, actorName]
+  );
+
+  const refreshData = useCallback(
+    async (forceRefresh = false, silent = false) => {
+      if (!embeddedInAdmin && !factorySession) return;
+      if (!silent) setLoading(true);
+      if (!silent) setErrorMsg('');
+      try {
+        const { submissions: loadedSubs, finalAudit: loadedFinal } =
+          await loadFactoryDayData(auditDate, { forceRefresh });
+        await applyDayData(loadedSubs, loadedFinal);
       } catch (err) {
         if (!silent) {
           setErrorMsg(
@@ -223,20 +239,44 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
         if (!silent) setLoading(false);
       }
     },
-    [auditDate, firebaseUser, embeddedInAdmin, factorySession, actorUid, actorName]
+    [auditDate, embeddedInAdmin, factorySession, applyDayData]
   );
 
+  // Reset unsaved edit guards when switching audit date
   useEffect(() => {
-    refreshData(false, false);
-  }, [refreshData, cloudConnected]);
+    dirtyDeptsRef.current.clear();
+    finalFormDirtyRef.current = false;
+  }, [auditDate]);
+
+  // Real-time subscription for selected auditDate (+ local/GCS initial sync)
+  useEffect(() => {
+    if (!embeddedInAdmin && !factorySession) return;
+    let active = true;
+    let firstEmit = true;
+    setLoading(true);
+    setErrorMsg('');
+    const unsub = subscribeFactoryDayData(auditDate, ({ submissions: s, finalAudit: fa }) => {
+      if (!active) return;
+      void applyDayData(s, fa).finally(() => {
+        if (active && firstEmit) {
+          firstEmit = false;
+          setLoading(false);
+        }
+      });
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [auditDate, embeddedInAdmin, factorySession, cloudConnected, applyDayData]);
 
   useAutoSync({
     enabled: Boolean((embeddedInAdmin || factorySession) && cloudConnected),
     topics: ['factory'],
-    intervalMs: 15000,
+    intervalMs: 45000,
     onSync: async () => {
       await drainPendingFactorySync();
-      await refreshData(true, true);
+      await refreshData(false, true);
     },
   });
 
@@ -357,6 +397,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
     itemId: string,
     patch: Partial<FactoryChecklistItemEntry>
   ) => {
+    dirtyDeptsRef.current.add(deptId);
     setDraftItemsByDept((prev) => {
       const current =
         prev[deptId] || buildEmptyDepartmentItems(deptId, actorUid, actorName);
@@ -406,6 +447,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
         employeeRole: userRole,
         existingSubmission: submissions[deptId],
       });
+      dirtyDeptsRef.current.delete(deptId);
       setSubmissions((prev) => ({ ...prev, [deptId]: saved }));
       setDraftItemsByDept((prev) => ({ ...prev, [deptId]: saved.items }));
       showToast(
@@ -465,6 +507,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
           employeeRole: userRole,
           existingSubmission: submissions[tpl.id],
         });
+        dirtyDeptsRef.current.delete(tpl.id);
         setSubmissions((prev) => ({ ...prev, [tpl.id]: saved }));
         setDraftItemsByDept((prev) => ({ ...prev, [tpl.id]: saved.items }));
         if (saved.syncStatus === 'synced') syncedCount++;
@@ -582,6 +625,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
         submissions,
         existingFinalAudit: finalAudit,
       });
+      finalFormDirtyRef.current = false;
       setFinalAudit(record);
       showToast(
         record.syncStatus === 'synced'
@@ -1474,6 +1518,7 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                 selfieCapturedAtIso={selfieCapturedAtIso}
                 readOnly={Boolean(finalAudit?.finalSubmitted)}
                 onCaptureSelfie={(dataUrl, iso) => {
+                  finalFormDirtyRef.current = true;
                   setSelfiePhoto(dataUrl);
                   setSelfieCapturedAtIso(iso);
                 }}
@@ -1484,7 +1529,10 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                   type="checkbox"
                   disabled={Boolean(finalAudit?.finalSubmitted)}
                   checked={physicalConfirmed}
-                  onChange={(e) => setPhysicalConfirmed(e.target.checked)}
+                  onChange={(e) => {
+                    finalFormDirtyRef.current = true;
+                    setPhysicalConfirmed(e.target.checked);
+                  }}
                   className="h-5 w-5 rounded border-slate-300 text-amber-700 focus:ring-amber-600"
                 />
                 <span className="text-xs sm:text-sm font-semibold text-slate-900">
@@ -1500,7 +1548,10 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                   rows={3}
                   disabled={Boolean(finalAudit?.finalSubmitted)}
                   value={finalRemarks}
-                  onChange={(e) => setFinalRemarks(e.target.value)}
+                  onChange={(e) => {
+                    finalFormDirtyRef.current = true;
+                    setFinalRemarks(e.target.value);
+                  }}
                   placeholder="Enter final factory audit summary, food safety observations, and verification notes…"
                   className="w-full rounded-xl border border-slate-300 bg-white p-3 text-xs text-slate-900 focus:border-amber-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-600"
                 />
@@ -1517,7 +1568,10 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                       Boolean(finalAudit?.finalSubmitted) ||
                       metrics.criticalFailedItems.length > 0
                     }
-                    onClick={() => setFinalResult('APPROVED')}
+                    onClick={() => {
+                      finalFormDirtyRef.current = true;
+                      setFinalResult('APPROVED');
+                    }}
                     className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       finalResult === 'APPROVED'
                         ? 'bg-emerald-600 text-white'
@@ -1531,7 +1585,10 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                   <button
                     type="button"
                     disabled={Boolean(finalAudit?.finalSubmitted)}
-                    onClick={() => setFinalResult('REINSPECTION REQUIRED')}
+                    onClick={() => {
+                      finalFormDirtyRef.current = true;
+                      setFinalResult('REINSPECTION REQUIRED');
+                    }}
                     className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                       finalResult === 'REINSPECTION REQUIRED'
                         ? 'bg-amber-600 text-white'
@@ -1545,7 +1602,10 @@ export const FactoryPortal: React.FC<FactoryPortalProps> = ({
                   <button
                     type="button"
                     disabled={Boolean(finalAudit?.finalSubmitted)}
-                    onClick={() => setFinalResult('REJECTED')}
+                    onClick={() => {
+                      finalFormDirtyRef.current = true;
+                      setFinalResult('REJECTED');
+                    }}
                     className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-bold transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                       finalResult === 'REJECTED'
                         ? 'bg-red-700 text-white'

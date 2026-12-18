@@ -16,6 +16,9 @@ import {
   loadAllManagerResolutionsForAdminPage,
   loadAllOpenIssuesForAdminPage,
   loadAllShopComplaintsForAdminPage,
+  subscribeAllManagerResolutionsForAdmin,
+  subscribeAllOpenIssuesForAdmin,
+  subscribeAllShopComplaintsForAdmin,
 } from '../services/managerService';
 import {
   IssueTargetKind,
@@ -119,16 +122,59 @@ export const AdminManagerTrackerView: React.FC<AdminManagerTrackerViewProps> = (
   );
 
   useEffect(() => {
-    if (isActive) {
-      refreshData(false, false);
-    }
-  }, [refreshData, isActive, cloudConnected]);
+    if (!isActive) return;
+    setLoading(true);
+    let pending = 3;
+    const finishOne = () => {
+      pending = Math.max(0, pending - 1);
+      if (pending === 0) setLoading(false);
+    };
+    let iInit = false;
+    let cInit = false;
+    let rInit = false;
+
+    const unsubIssues = subscribeAllOpenIssuesForAdmin((rows) => {
+      setOpenIssuesList(rows);
+      if (!iInit) {
+        iInit = true;
+        finishOne();
+      }
+    }, outletFilter);
+
+    const unsubComplaints = subscribeAllShopComplaintsForAdmin(
+      (rows) => {
+        setComplaints(rows);
+        if (!cInit) {
+          cInit = true;
+          finishOne();
+        }
+      },
+      { outletId: outletFilter, dateFilter }
+    );
+
+    const unsubResolutions = subscribeAllManagerResolutionsForAdmin(
+      (rows) => {
+        setResolutions(rows);
+        if (!rInit) {
+          rInit = true;
+          finishOne();
+        }
+      },
+      { outletId: outletFilter, dateFilter }
+    );
+
+    return () => {
+      unsubIssues();
+      unsubComplaints();
+      unsubResolutions();
+    };
+  }, [isActive, outletFilter, dateFilter, cloudConnected]);
 
   useAutoSync({
     enabled: isActive && cloudConnected,
     topics: ['manager', 'open_issues', 'sessions'],
-    intervalMs: 15000,
-    onSync: () => refreshData(true, true),
+    intervalMs: 45000,
+    onSync: () => refreshData(false, true),
   });
 
   const handleLoadMoreOpenIssues = async () => {

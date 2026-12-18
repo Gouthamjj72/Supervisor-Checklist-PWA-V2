@@ -37,6 +37,7 @@ import {
   submitInspectionSession,
   subscribeChecklistConfig,
   subscribeOpenIssues,
+  subscribeSupervisorOutletSessions,
 } from '../services/auditService';
 import {
   signOutGoogle,
@@ -149,6 +150,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     run: () => Promise<void>;
   } | null>(null);
   const draftDirtyRef = useRef(false);
+  const lastSlotKeyRef = useRef('');
   const validationRef = useRef<HTMLDivElement | null>(null);
 
   const sessionId = `${inspectionDate}__${lockedOutlet.id}__${batchType}`;
@@ -178,35 +180,35 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     [supervisor.uid, lockedOutlet.id, cloudConnected]
   );
 
-  // Subscribe configs, open issues, and supervisor's scoped outlet sessions (limit 50 + pagination)
+  // Subscribe configs, open issues, and supervisor's scoped outlet sessions in real time
   useEffect(() => {
     let active = true;
     const unsubApp = subscribeChecklistConfig('appliances', setApplianceTemplates);
     const unsubCont = subscribeChecklistConfig('containers', setContainerTemplates);
     const unsubIssues = subscribeOpenIssues(lockedOutlet.id, setOpenIssues);
-    loadSupervisorOutletSessionsPage({
-      supervisorUid: supervisor.uid,
-      outletId: lockedOutlet.id,
-      pageSize: 50,
-    }).then((res) => {
-      if (!active) return;
-      setMySessions(res.items);
-      setSessionsNextToken(res.nextPageToken);
-    });
+    const unsubSessions = subscribeSupervisorOutletSessions(
+      supervisor.uid,
+      lockedOutlet.id,
+      (rows) => {
+        if (active) setMySessions(rows);
+      },
+      { activeSessionId: sessionId, reportDate }
+    );
     return () => {
       active = false;
       unsubApp();
       unsubCont();
       unsubIssues();
+      unsubSessions();
     };
-  }, [supervisor.uid, lockedOutlet.id, cloudConnected]);
+  }, [supervisor.uid, lockedOutlet.id, cloudConnected, sessionId, reportDate]);
 
-  // Keep User Portal live-synced with Management Portal (reopens, edits, manager resolutions, open issues)
+  // Backup sync for User Portal alongside live Firestore listeners
   useAutoSync({
     enabled: isOnline && cloudConnected,
     topics: ['sessions', 'open_issues', 'manager', 'config'],
-    intervalMs: 15000,
-    onSync: () => syncUserSessionsAndIssues(true),
+    intervalMs: 45000,
+    onSync: () => syncUserSessionsAndIssues(false),
   });
 
   const handleSyncReportDate = async () => {
@@ -295,6 +297,12 @@ export const UserPortal: React.FC<UserPortalProps> = ({
     if (editingSession && editingSession.id === sessionId) {
       return;
     }
+
+    const slotKey = `${sessionId}::${existingSessionForSlot?.status || 'none'}`;
+    if (lastSlotKeyRef.current === slotKey && draftDirtyRef.current) {
+      return;
+    }
+    lastSlotKeyRef.current = slotKey;
 
     let active = true;
     setDraftLoaded(false);
